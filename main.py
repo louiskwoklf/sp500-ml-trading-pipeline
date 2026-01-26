@@ -153,6 +153,7 @@ def _require_pandas(logger: logging.Logger):
         raise RuntimeError("Missing dependency: pandas") from exc
 
 
+
 def _require_numpy(logger: logging.Logger):
     """Import numpy lazily and raise a helpful error if unavailable."""
     try:
@@ -163,6 +164,21 @@ def _require_numpy(logger: logging.Logger):
             "numpy is required for dataset construction. Ensure it is installed in environment.yml."
         )
         raise RuntimeError("Missing dependency: numpy") from exc
+
+
+# Helper: Lazy import matplotlib with Agg backend for headless environments
+def _require_matplotlib(logger: logging.Logger):
+    """Import matplotlib.pyplot as plt with 'Agg' backend, raise error if unavailable."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt  # type: ignore
+        return plt
+    except Exception as exc:  # pragma: no cover
+        logger.error(
+            "matplotlib is required for plotting. Ensure it is installed in environment.yml."
+        )
+        raise RuntimeError("Missing dependency: matplotlib") from exc
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -816,6 +832,7 @@ def _split_by_date(dates: Sequence[str]):
     return out
 
 
+
 def build_dataset_t5(
     paths: Dict[str, Path],
     logger: logging.Logger,
@@ -975,6 +992,380 @@ def build_dataset_t5(
         "N_test": int(len(y_test)),
         "L": int(lookback),
         "F": int(len(feature_cols)),
+    }
+
+
+# === T7 Feature Analysis + Representation/Feature Impact ===
+
+def _macro_f1(y_true, y_pred) -> float:
+    """Compute macro-F1 for 3-class labels {0,1,2} without external deps."""
+    # Confusion-based per-class precision/recall
+    classes = [0, 1, 2]
+    f1s = []
+    for c in classes:
+        tp = sum(1 for yt, yp in zip(y_true, y_pred) if yt == c and yp == c)
+        fp = sum(1 for yt, yp in zip(y_true, y_pred) if yt != c and yp == c)
+        fn = sum(1 for yt, yp in zip(y_true, y_pred) if yt == c and yp != c)
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2 * prec * rec) / (prec + rec) if (prec + rec) > 0 else 0.0
+        f1s.append(f1)
+    return float(sum(f1s) / len(f1s))
+
+
+def _nearest_centroid_fit(X, y):
+    """Fit a simple nearest-centroid classifier. Returns (centroids, classes)."""
+    np = __import__("numpy")
+    classes = np.unique(y)
+    centroids = {}
+    for c in classes:
+        centroids[int(c)] = X[y == c].mean(axis=0)
+    return centroids, classes
+
+
+def _nearest_centroid_predict(X, centroids, classes):
+    """Predict using nearest centroid (euclidean distance)."""
+    np = __import__("numpy")
+    preds = []
+    for row in X:
+        best_c = None
+        best_d = None
+        for c in classes:
+            c_int = int(c)
+            d = float(np.sum((row - centroids[c_int]) ** 2))
+            if best_d is None or d < best_d:
+                best_d = d
+                best_c = c_int
+        preds.append(int(best_c) if best_c is not None else 1)
+    return preds
+
+
+def _standardize_train_apply(X_train, X_other):
+    """Z-score standardize using train mean/std; guard against zero std."""
+    np = __import__("numpy")
+    mu = X_train.mean(axis=0)
+    sd = X_train.std(axis=0)
+    sd = np.where(sd == 0, 1.0, sd)
+    return (X_train - mu) / sd, (X_other - mu) / sd
+
+
+def _save_barplot(path: Path, labels: Sequence[str], values: Sequence[float], title: str, xlabel: str, ylabel: str, top_k: int = 30) -> None:
+    """Save a simple bar plot for the top_k absolute values."""
+    plt = _require_matplotlib(logging.getLogger("pipeline"))
+
+    pairs = list(zip(labels, values))
+    pairs = sorted(pairs, key=lambda x: abs(float(x[1])), reverse=True)
+    pairs = pairs[: min(top_k, len(pairs))]
+
+    labs = [p[0] for p in pairs][::-1]
+    vals = [float(p[1]) for p in pairs][::-1]
+
+    fig = plt.figure(figsize=(10, max(4, int(0.25 * len(labs)))))
+    ax = fig.add_subplot(111)
+    ax.barh(range(len(labs)), vals)
+    ax.set_yticks(range(len(labs)))
+    ax.set_yticklabels(labs)
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path.as_posix(), dpi=200)
+    plt.close(fig)
+
+
+def _save_hist(path: Path, series, title: str, xlabel: str) -> None:
+    """Save a histogram for a numeric pandas Series."""
+    plt = _require_matplotlib(logging.getLogger("pipeline"))
+    data = [float(x) for x in series.dropna().to_list()]
+    fig = plt.figure(figsize=(8, 4.5))
+    ax = fig.add_subplot(111)
+    ax.hist(data, bins=60)
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("Count")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path.as_posix(), dpi=200)
+    plt.close(fig)
+
+
+def _save_corr_heatmap(path: Path, corr_df, title: str) -> None:
+    """Save a correlation heatmap for a small correlation DataFrame."""
+    plt = _require_matplotlib(logging.getLogger("pipeline"))
+
+    mat = corr_df.to_numpy()
+    labels = list(corr_df.columns)
+
+    fig = plt.figure(figsize=(10, 9))
+    ax = fig.add_subplot(111)
+    im = ax.imshow(mat, vmin=-1.0, vmax=1.0, aspect="auto")
+    ax.set_title(title)
+    ax.set_xticks(range(len(labels)))
+    ax.set_xticklabels(labels, rotation=90, fontsize=7)
+    ax.set_yticks(range(len(labels)))
+    ax.set_yticklabels(labels, fontsize=7)
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path.as_posix(), dpi=220)
+    plt.close(fig)
+
+
+def run_feature_analysis_t7(
+    paths: Dict[str, Path],
+    logger: logging.Logger,
+    db_path: str,
+    series_ids: Sequence[str],
+    lookback: int,
+    horizon: int,
+    theta: float,
+) -> Dict[str, Any]:
+    """T7: Feature analysis + representation impact.
+
+    What this produces (artifacts):
+    - Missingness report + bar plot
+    - Basic distribution histograms for key features
+    - Correlation redundancy report (+ optional heatmap)
+    - Validation-only ablations using a simple nearest-centroid proxy model
+
+    Notes:
+    - All model/feature selection signals are computed on TRAIN/VAL only.
+    - This stage is designed to be lightweight and dependency-minimal.
+    """
+    pd = _require_pandas(logger)
+    np = _require_numpy(logger)
+
+    prices_df, external_df = _read_clean_tables_from_sqlite(db_path=db_path, logger=logger)
+    feat_df, feature_cols = _build_feature_frame(
+        prices_df=prices_df,
+        external_long_df=external_df,
+        series_ids=series_ids,
+        logger=logger,
+    )
+    labeled = _make_labels(feat_df, horizon=horizon, theta=theta, logger=logger)
+
+    # Drop last horizon rows (no label)
+    if horizon > 0 and len(labeled) > horizon:
+        labeled = labeled.iloc[:-horizon].copy()
+
+    # Split rows by date for feature analysis (train/val only to avoid peeking)
+    labeled["split"] = labeled["date_str"].apply(lambda d: "train" if d <= "2023-12-31" else ("val" if d <= "2024-12-31" else "test"))
+
+    # --- Missingness (train+val only) ---
+    tv = labeled[labeled["split"].isin(["train", "val"])].copy()
+    miss_rates = {c: float(tv[c].isna().mean()) for c in feature_cols}
+
+    miss_items = sorted(miss_rates.items(), key=lambda x: x[1], reverse=True)
+    miss_csv = paths["metrics"] / "t7_missingness.csv"
+    pd.DataFrame(miss_items, columns=["feature", "missing_rate"]).to_csv(miss_csv, index=False)
+
+    miss_plot = paths["figures"] / "t7_missingness_top30.png"
+    _save_barplot(
+        path=miss_plot,
+        labels=[k for k, _ in miss_items],
+        values=[v for _, v in miss_items],
+        title="T7 Missingness rate by feature (train+val)",
+        xlabel="Missing rate",
+        ylabel="Feature",
+        top_k=30,
+    )
+
+    # --- Distribution sanity (train+val only) ---
+    hist_paths: List[str] = []
+    key_hists = [
+        ("close_ret_1d", "Daily close return"),
+        ("ret_std_20", "20d return volatility"),
+    ]
+    # Add a couple of externals if present
+    for sid in ["VIXCLS", "DGS10", "UNRATE", "CPIAUCSL", "ICSA"]:
+        col = f"{sid}_level"
+        if col in tv.columns:
+            key_hists.append((col, f"{sid} level"))
+
+    for col, title in key_hists:
+        if col in tv.columns:
+            p = paths["figures"] / f"t7_hist_{col}.png"
+            _save_hist(p, tv[col], title=f"T7 Distribution: {title} (train+val)", xlabel=col)
+            hist_paths.append(p.as_posix())
+
+    # --- Outlier counts (robust z using MAD) ---
+    out_rows = []
+    for c in feature_cols:
+        s = tv[c]
+        s_non = s.dropna()
+        if s_non.empty:
+            continue
+        med = float(s_non.median())
+        mad = float((s_non - med).abs().median())
+        if mad == 0:
+            continue
+        rz = 0.6745 * (s_non - med) / mad
+        out_count = int((rz.abs() > 6.0).sum())
+        out_rows.append((c, out_count, float(out_count) / float(len(s_non))))
+
+    out_csv = paths["metrics"] / "t7_outliers_robust.csv"
+    pd.DataFrame(out_rows, columns=["feature", "n_outliers_rz_gt6", "rate"]).sort_values(
+        by=["n_outliers_rz_gt6", "rate"], ascending=False
+    ).to_csv(out_csv, index=False)
+
+    # --- Correlation / redundancy (train+val only) ---
+    tv_num = tv[feature_cols].copy()
+    corr = tv_num.corr(method="pearson", min_periods=200)
+
+    # Top highly correlated pairs
+    pairs = []
+    cols = list(corr.columns)
+    for i in range(len(cols)):
+        for j in range(i + 1, len(cols)):
+            v = corr.iloc[i, j]
+            if pd.notna(v) and abs(float(v)) >= 0.95:
+                pairs.append((cols[i], cols[j], float(v)))
+    pairs = sorted(pairs, key=lambda x: abs(x[2]), reverse=True)
+
+    corr_pairs_csv = paths["metrics"] / "t7_corr_pairs_abs_ge_0p95.csv"
+    pd.DataFrame(pairs, columns=["feature_a", "feature_b", "corr"]).to_csv(corr_pairs_csv, index=False)
+
+    # Heatmap for a manageable subset: all price features + external levels (not chg)
+    subset = [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "log_close",
+        "log_volume",
+        "close_ret_1d",
+        "ret_mean_5",
+        "ret_std_5",
+        "ret_mean_20",
+        "ret_std_20",
+    ]
+    for sid in series_ids:
+        lev = f"{sid}_level"
+        if lev in corr.columns:
+            subset.append(lev)
+
+    subset = [c for c in subset if c in corr.columns]
+    if len(subset) >= 2:
+        corr_subset = corr.loc[subset, subset]
+        corr_heat = paths["figures"] / "t7_corr_heatmap_subset.png"
+        _save_corr_heatmap(corr_heat, corr_subset, title="T7 Correlation heatmap (subset, train+val)")
+    else:
+        corr_heat = None
+
+    # --- Validation ablations (proxy model) ---
+    # Use last timestep features from sequence windows to match the eventual LSTM decision point.
+    # Build sequences from labeled frame to ensure the same cleaning rules apply.
+    X_all, y_all, d_all = _build_sequence_arrays(df=labeled, feature_cols=feature_cols, lookback=lookback, logger=logger)
+    splits = _split_by_date(d_all)
+    splits_arr = np.asarray(splits)
+
+    def _select_last_step(X):
+        return X[:, -1, :]
+
+    X_last = _select_last_step(X_all)
+
+    train_mask = splits_arr == "train"
+    val_mask = splits_arr == "val"
+
+    X_tr = X_last[train_mask]
+    y_tr = y_all[train_mask]
+    X_va = X_last[val_mask]
+    y_va = y_all[val_mask]
+
+    # Feature index lookup
+    fname_to_idx = {n: i for i, n in enumerate(feature_cols)}
+
+    def _cols_for_series(sids: Sequence[str]) -> List[str]:
+        cols2 = []
+        for sid in sids:
+            cols2.extend([f"{sid}_level", f"{sid}_chg_1d"])
+        return cols2
+
+    price_cols = [c for c in feature_cols if not any(c.startswith(f"{sid}_") for sid in series_ids)]
+    market_sids = [sid for sid in ["VIXCLS", "NASDAQCOM"] if sid in series_ids]
+    macro_sids = [sid for sid in series_ids if sid not in market_sids]
+
+    ablations = {
+        "prices_only": price_cols,
+        "prices_plus_market": price_cols + _cols_for_series(market_sids),
+        "prices_plus_macro": price_cols + _cols_for_series(macro_sids),
+        "all_features": list(feature_cols),
+    }
+
+    ablation_rows = []
+    for name, cols_sel in ablations.items():
+        idxs = [fname_to_idx[c] for c in cols_sel if c in fname_to_idx]
+        if not idxs:
+            continue
+        Xtr = X_tr[:, idxs]
+        Xva = X_va[:, idxs]
+
+        Xtr_s, Xva_s = _standardize_train_apply(Xtr, Xva)
+        centroids, classes = _nearest_centroid_fit(Xtr_s, y_tr)
+        y_pred = _nearest_centroid_predict(Xva_s, centroids, classes)
+
+        mf1 = _macro_f1(list(y_va), y_pred)
+        ablation_rows.append((name, int(len(idxs)), float(mf1)))
+
+    ablation_rows = sorted(ablation_rows, key=lambda x: x[2], reverse=True)
+    ablation_csv = paths["metrics"] / "t7_ablations_val_macro_f1.csv"
+    pd.DataFrame(ablation_rows, columns=["setting", "n_features", "val_macro_f1"]).to_csv(ablation_csv, index=False)
+
+    # Also create a bar plot for ablations
+    abl_plot = paths["figures"] / "t7_ablations_val_macro_f1.png"
+    _save_barplot(
+        path=abl_plot,
+        labels=[r[0] for r in ablation_rows],
+        values=[r[2] for r in ablation_rows],
+        title="T7 Validation ablations (proxy model): macro-F1",
+        xlabel="Validation macro-F1",
+        ylabel="Ablation setting",
+        top_k=20,
+    )
+
+    # Write a single summary JSON for the report
+    summary = {
+        "generated_at_utc": utc_now_iso(),
+        "parameters": {"lookback_L": int(lookback), "horizon_H": int(horizon), "theta": float(theta)},
+        "missingness": {
+            "csv": miss_csv.as_posix(),
+            "plot": miss_plot.as_posix(),
+            "worst_5": miss_items[:5],
+        },
+        "distributions": {"histograms": hist_paths},
+        "outliers": {"csv": out_csv.as_posix()},
+        "correlation": {
+            "pairs_csv": corr_pairs_csv.as_posix(),
+            "heatmap": corr_heat.as_posix() if corr_heat is not None else None,
+            "n_pairs_abs_ge_0p95": int(len(pairs)),
+        },
+        "ablations": {
+            "csv": ablation_csv.as_posix(),
+            "plot": abl_plot.as_posix(),
+            "rows": ablation_rows,
+            "note": "Proxy nearest-centroid classifier on last-step features (train->val) to estimate feature-set impact.",
+        },
+        "notes": [
+            "All statistics and ablations are computed on train/val only; test is not used for selection.",
+            "External series are already aligned to SPY trading days and forward-filled (no backfill).",
+        ],
+    }
+
+    summary_path = paths["metrics"] / "t7_feature_analysis_summary.json"
+    _write_json(summary_path, summary)
+
+    logger.info("T7 wrote: %s", summary_path.as_posix())
+    logger.info("T7 figures: %s", paths["figures"].as_posix())
+    logger.info("T7 metrics:  %s", paths["metrics"].as_posix())
+
+    return {
+        "summary_json": summary_path.as_posix(),
+        "missingness_csv": miss_csv.as_posix(),
+        "outliers_csv": out_csv.as_posix(),
+        "corr_pairs_csv": corr_pairs_csv.as_posix(),
+        "ablations_csv": ablation_csv.as_posix(),
     }
 
 
@@ -1242,6 +1633,7 @@ def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> 
     """Run the end-to-end pipeline.
 
     Note: Later steps are still stubs, but data acquisition (T3) is implemented.
+    Step 5 runs T7 feature analysis and writes figures/metrics.
     """
     # 1) Collect data (T3: discovery + acquisition)
     t0 = log_stage(logger, "collect_data")
@@ -1333,9 +1725,26 @@ def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> 
     )
     end_stage(logger, "build_dataset_t5", t0)
 
-    # 5) Analyse + save plots
+    # 5) Analyse + save plots (runs T7 feature analysis and writes figures/metrics)
     t0 = log_stage(logger, "analyse_data_and_save_plots")
-    # TODO: generate figures and save under paths["figures"]
+    t7_result = run_feature_analysis_t7(
+        paths=paths,
+        logger=logger,
+        db_path=str(result["db_path"]),
+        series_ids=[
+            "VIXCLS",
+            "NASDAQCOM",
+            "DGS10",
+            "DFF",
+            "CPIAUCSL",
+            "UNRATE",
+            "ICSA",
+        ],
+        lookback=60,
+        horizon=5,
+        theta=0.005,
+    )
+    logger.info("T7 feature analysis summary: %s", t7_result["summary_json"])
     end_stage(logger, "analyse_data_and_save_plots", t0)
 
     # 6) Train model
