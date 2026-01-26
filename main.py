@@ -181,6 +181,18 @@ def _require_matplotlib(logger: logging.Logger):
         raise RuntimeError("Missing dependency: matplotlib") from exc
 
 
+def _require_torch(logger: logging.Logger):
+    """Import torch lazily and raise a helpful error if unavailable."""
+    try:
+        import torch  # type: ignore
+        return torch
+    except Exception as exc:  # pragma: no cover
+        logger.error(
+            "PyTorch is required for training/evaluation (T8). Ensure it is installed in environment.yml."
+        )
+        raise RuntimeError("Missing dependency: torch") from exc
+
+
 def _sha256_bytes(data: bytes) -> str:
     """Return SHA-256 hex digest for a byte string."""
     return hashlib.sha256(data).hexdigest()
@@ -1090,6 +1102,7 @@ def _save_hist(path: Path, series, title: str, xlabel: str) -> None:
     plt.close(fig)
 
 
+
 def _save_corr_heatmap(path: Path, corr_df, title: str) -> None:
     """Save a correlation heatmap for a small correlation DataFrame."""
     plt = _require_matplotlib(logging.getLogger("pipeline"))
@@ -1110,6 +1123,739 @@ def _save_corr_heatmap(path: Path, corr_df, title: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path.as_posix(), dpi=220)
     plt.close(fig)
+
+
+# === T8 Training + Evaluation Protocol ===
+
+class _SeqDataset:
+    """Torch dataset for sequence classification."""
+
+    def __init__(self, X, y):
+        self.X = X
+        self.y = y
+
+    def __len__(self):
+        return int(self.y.shape[0])
+
+    def __getitem__(self, idx):
+        return self.X[idx], self.y[idx]
+
+
+def _load_seq_npz(npz_path: str, logger: logging.Logger):
+    """Load the sequence dataset NPZ produced by T5."""
+    np = _require_numpy(logger)
+    if not Path(npz_path).exists():
+        raise RuntimeError(f"Dataset NPZ not found: {npz_path}")
+    d = np.load(npz_path, allow_pickle=False)
+    out = {
+        "X_train": d["X_train"],
+        "y_train": d["y_train"],
+        "d_train": d["d_train"],
+        "X_val": d["X_val"],
+        "y_val": d["y_val"],
+        "d_val": d["d_val"],
+        "X_test": d["X_test"],
+        "y_test": d["y_test"],
+        "d_test": d["d_test"],
+        "feature_names": d["feature_names"],
+    }
+    logger.info(
+        "Loaded NPZ: train=%s val=%s test=%s",
+        str(out["X_train"].shape),
+        str(out["X_val"].shape),
+        str(out["X_test"].shape),
+    )
+    return out
+
+
+def _standardize_sequences_train_apply(X_train, X_other, logger: logging.Logger):
+    """Standardize sequences using train mean/std across (N,L)."""
+    np = _require_numpy(logger)
+    mu = X_train.reshape(-1, X_train.shape[-1]).mean(axis=0)
+    sd = X_train.reshape(-1, X_train.shape[-1]).std(axis=0)
+    sd = np.where(sd == 0, 1.0, sd)
+    X_train_s = (X_train - mu) / sd
+    X_other_s = (X_other - mu) / sd
+    return X_train_s, X_other_s, mu, sd
+
+
+def _accuracy(y_true: Sequence[int], y_pred: Sequence[int]) -> float:
+    """Compute accuracy."""
+    if not y_true:
+        return 0.0
+    correct = sum(1 for yt, yp in zip(y_true, y_pred) if int(yt) == int(yp))
+    return float(correct / len(y_true))
+
+
+def _confusion_3(y_true: Sequence[int], y_pred: Sequence[int]):
+    """3x3 confusion matrix for labels {0,1,2}."""
+    m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    for yt, yp in zip(y_true, y_pred):
+        yt_i = int(yt)
+        yp_i = int(yp)
+        if 0 <= yt_i <= 2 and 0 <= yp_i <= 2:
+            m[yt_i][yp_i] += 1
+    return m
+
+
+def _save_confusion_plot(path: Path, cm, title: str) -> None:
+    """Save a confusion matrix plot."""
+    plt = _require_matplotlib(logging.getLogger("pipeline"))
+    fig = plt.figure(figsize=(5.5, 5.0))
+    ax = fig.add_subplot(111)
+    im = ax.imshow(cm, aspect="auto")
+    ax.set_title(title)
+    ax.set_xlabel("Predicted")
+    ax.set_ylabel("True")
+    ax.set_xticks([0, 1, 2])
+    ax.set_yticks([0, 1, 2])
+    ax.set_xticklabels(["Sell", "Hold", "Buy"])
+    ax.set_yticklabels(["Sell", "Hold", "Buy"])
+    for i in range(3):
+        for j in range(3):
+            ax.text(j, i, str(int(cm[i][j])), ha="center", va="center")
+    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path.as_posix(), dpi=220)
+    plt.close(fig)
+
+
+def _policy_actions_from_logits(logits):
+    """Policy layer: map logits -> action labels in {0,1,2}."""
+    return logits.argmax(dim=-1)
+
+
+def _action_to_position(action: int) -> int:
+    """Map action label to trading position."""
+    if int(action) == 2:
+        return 1
+    if int(action) == 0:
+        return -1
+    return 0
+
+
+def _compute_equity_curve(dates: Sequence[str], closes: Sequence[float], actions: Sequence[int], cost_rate: float):
+    """Backtest equity curve using close-to-close returns and transaction costs on position changes."""
+    if len(dates) != len(closes) or len(dates) != len(actions):
+        raise RuntimeError("Backtest inputs must have same length")
+    if len(dates) < 2:
+        return {"dates": list(dates), "equity": [1.0], "positions": [0]}
+
+    equity = [1.0]
+    positions = []
+    prev_pos = 0
+
+    for i in range(len(dates) - 1):
+        pos = _action_to_position(int(actions[i]))
+        positions.append(pos)
+        ret = (float(closes[i + 1]) / float(closes[i])) - 1.0
+        turnover = abs(pos - prev_pos)
+        cost = float(cost_rate) * float(turnover)
+        pnl = float(pos) * float(ret) - cost
+        equity.append(float(equity[-1] * (1.0 + pnl)))
+        prev_pos = pos
+
+    positions.append(prev_pos)
+    return {"dates": list(dates), "equity": equity, "positions": positions}
+
+
+def _save_equity_plot(path: Path, dates: Sequence[str], equity: Sequence[float], bench: Sequence[float], title: str) -> None:
+    """Save equity curve plot vs benchmark."""
+    plt = _require_matplotlib(logging.getLogger("pipeline"))
+    fig = plt.figure(figsize=(9, 4.6))
+    ax = fig.add_subplot(111)
+    ax.plot(list(range(len(equity))), list(equity), label="Policy")
+    ax.plot(list(range(len(bench))), list(bench), label="Buy&Hold")
+    ax.set_title(title)
+    ax.set_xlabel("Time step")
+    ax.set_ylabel("Equity")
+    ax.legend()
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path.as_posix(), dpi=220)
+    plt.close(fig)
+
+
+def _read_close_series_for_dates(db_path: str, dates: Sequence[str], logger: logging.Logger):
+    """Fetch close prices for the given dates from SQLite clean_prices."""
+    pd = _require_pandas(logger)
+    conn = _sqlite_connect(Path(db_path))
+    try:
+        q = "SELECT date, close FROM clean_prices WHERE date IN ({})".format(",".join(["?"] * len(dates)))
+        df = pd.read_sql_query(q, conn, params=list(dates))
+    finally:
+        conn.close()
+
+    if df.empty:
+        raise RuntimeError("No close prices returned for requested dates")
+
+    mp = {str(r["date"]): float(r["close"]) for _, r in df.iterrows()}
+    closes = []
+    missing = 0
+    for d in dates:
+        if d in mp:
+            closes.append(mp[d])
+        else:
+            closes.append(float("nan"))
+            missing += 1
+    if missing > 0:
+        logger.warning("Missing close prices for %d/%d backtest dates", missing, len(dates))
+    return closes
+
+
+def _ma_crossover_actions(db_path: str, dates: Sequence[str], short_w: int, long_w: int, logger: logging.Logger):
+    """Moving-average crossover baseline producing actions in {0,1,2}."""
+    pd = _require_pandas(logger)
+
+    conn = _sqlite_connect(Path(db_path))
+    try:
+        df = pd.read_sql_query("SELECT date, close FROM clean_prices ORDER BY date ASC;", conn)
+    finally:
+        conn.close()
+
+    df["date"] = df["date"].astype(str)
+    df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df = df.dropna(subset=["close"]).copy()
+
+    df["ma_s"] = df["close"].rolling(window=short_w, min_periods=short_w).mean()
+    df["ma_l"] = df["close"].rolling(window=long_w, min_periods=long_w).mean()
+
+    def _sig(ms, ml):
+        if pd.isna(ms) or pd.isna(ml):
+            return 1
+        if float(ms) > float(ml):
+            return 2
+        if float(ms) < float(ml):
+            return 0
+        return 1
+
+    df["action"] = [int(_sig(ms, ml)) for ms, ml in zip(df["ma_s"], df["ma_l"]) ]
+
+    mp = {str(r["date"]): int(r["action"]) for _, r in df.iterrows()}
+    return [int(mp.get(str(d), 1)) for d in dates]
+
+
+def _train_one_seed_torch(
+    X_train,
+    y_train,
+    X_val,
+    y_val,
+    seed: int,
+    time_budget_s: float,
+    device_str: str,
+    logger: logging.Logger,
+):
+    """Train LSTM policy network for one seed with a hard wall-clock cutoff."""
+    torch = _require_torch(logger)
+    np = _require_numpy(logger)
+
+    set_global_seeds(seed, logger)
+
+    device = torch.device(device_str)
+
+    Xtr_s, Xva_s, mu, sd = _standardize_sequences_train_apply(X_train, X_val, logger)
+
+    Xtr_t = torch.tensor(Xtr_s, dtype=torch.float32)
+    ytr_t = torch.tensor(y_train.astype(int), dtype=torch.long)
+    Xva_t = torch.tensor(Xva_s, dtype=torch.float32)
+    yva_t = torch.tensor(y_val.astype(int), dtype=torch.long)
+
+    batch_size = 64
+    train_ds = _SeqDataset(Xtr_t, ytr_t)
+    val_ds = _SeqDataset(Xva_t, yva_t)
+
+    train_loader = torch.utils.data.DataLoader(train_ds, batch_size=batch_size, shuffle=True)
+    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+
+    class LSTMPolicyNet(torch.nn.Module):
+        """Linear(128) -> LSTM(128) -> LSTM(128) -> Linear(128) + policy head."""
+
+        def __init__(self, n_features: int):
+            super().__init__()
+            self.inp = torch.nn.Linear(n_features, 128)
+            self.act = torch.nn.ReLU()
+            self.lstm = torch.nn.LSTM(input_size=128, hidden_size=128, num_layers=2, batch_first=True)
+            self.fc = torch.nn.Linear(128, 128)
+            self.out = torch.nn.Linear(128, 3)
+
+        def forward(self, x):
+            z = self.act(self.inp(x))
+            z, _ = self.lstm(z)
+            z_last = z[:, -1, :]
+            z2 = self.act(self.fc(z_last))
+            logits = self.out(z2)
+            return logits
+
+    model = LSTMPolicyNet(n_features=int(X_train.shape[-1])).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    crit = torch.nn.CrossEntropyLoss()
+
+    t_start = time.time()
+    history = []
+    best_val_f1 = -1.0
+    best_state = None
+
+    max_epochs = 50
+    for epoch in range(1, max_epochs + 1):
+        if (time.time() - t_start) > time_budget_s:
+            logger.warning("Time budget hit during training; stopping at epoch %d", epoch)
+            break
+
+        model.train()
+        total_loss = 0.0
+        n_seen = 0
+        for xb, yb in train_loader:
+            if (time.time() - t_start) > time_budget_s:
+                break
+            xb = xb.to(device)
+            yb = yb.to(device)
+            opt.zero_grad()
+            logits = model(xb)
+            loss = crit(logits, yb)
+            loss.backward()
+            opt.step()
+            bs = int(yb.shape[0])
+            total_loss += float(loss.item()) * bs
+            n_seen += bs
+
+        train_loss = float(total_loss / max(1, n_seen))
+
+        model.eval()
+        y_pred = []
+        y_true = []
+        val_loss_total = 0.0
+        val_n = 0
+        with torch.no_grad():
+            for xb, yb in val_loader:
+                xb = xb.to(device)
+                yb = yb.to(device)
+                logits = model(xb)
+                loss = crit(logits, yb)
+                bs = int(yb.shape[0])
+                val_loss_total += float(loss.item()) * bs
+                val_n += bs
+                acts = _policy_actions_from_logits(logits).detach().cpu().numpy().tolist()
+                y_pred.extend([int(a) for a in acts])
+                y_true.extend([int(v) for v in yb.detach().cpu().numpy().tolist()])
+
+        val_loss = float(val_loss_total / max(1, val_n))
+        val_f1 = _macro_f1(y_true, y_pred)
+        val_acc = _accuracy(y_true, y_pred)
+
+        history.append(
+            {
+                "epoch": int(epoch),
+                "train_loss": float(train_loss),
+                "val_loss": float(val_loss),
+                "val_macro_f1": float(val_f1),
+                "val_acc": float(val_acc),
+                "elapsed_s": float(time.time() - t_start),
+            }
+        )
+
+        if val_f1 > best_val_f1:
+            best_val_f1 = float(val_f1)
+            best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+
+    if best_state is None:
+        best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+
+    return {
+        "best_val_macro_f1": float(best_val_f1),
+        "history": history,
+        "state_dict": best_state,
+        "mu": np.asarray(mu, dtype=float),
+        "sd": np.asarray(sd, dtype=float),
+    }
+
+
+def _predict_torch(
+    state_dict,
+    mu,
+    sd,
+    X,
+    device_str: str,
+    logger: logging.Logger,
+):
+    """Predict actions using a saved state dict and train normalization."""
+    torch = _require_torch(logger)
+
+    device = torch.device(device_str)
+
+    class LSTMPolicyNet(torch.nn.Module):
+        def __init__(self, n_features: int):
+            super().__init__()
+            self.inp = torch.nn.Linear(n_features, 128)
+            self.act = torch.nn.ReLU()
+            self.lstm = torch.nn.LSTM(input_size=128, hidden_size=128, num_layers=2, batch_first=True)
+            self.fc = torch.nn.Linear(128, 128)
+            self.out = torch.nn.Linear(128, 3)
+
+        def forward(self, x):
+            z = self.act(self.inp(x))
+            z, _ = self.lstm(z)
+            z_last = z[:, -1, :]
+            z2 = self.act(self.fc(z_last))
+            return self.out(z2)
+
+    model = LSTMPolicyNet(n_features=int(X.shape[-1])).to(device)
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    Xs = (X - mu) / sd
+    X_t = torch.tensor(Xs, dtype=torch.float32).to(device)
+
+    with torch.no_grad():
+        logits = model(X_t)
+        acts = _policy_actions_from_logits(logits).detach().cpu().numpy().tolist()
+    return [int(a) for a in acts]
+
+
+def run_training_t8(
+    paths: Dict[str, Path],
+    logger: logging.Logger,
+    db_path: str,
+    series_ids: Sequence[str],
+    lookback: int,
+    grid_horizons: Sequence[int],
+    grid_thetas: Sequence[float],
+    time_budget_minutes: int,
+    seeds: Sequence[int],
+) -> Dict[str, Any]:
+    """T8: Model selection on validation + training (time-budgeted)."""
+    torch = _require_torch(logger)
+    np = _require_numpy(logger)
+    pd = _require_pandas(logger)
+
+    device_str = "cuda" if torch.cuda.is_available() else "cpu"
+
+    models_dir = paths["models"]
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    selected_cfg_path = models_dir / "t8_selected_config.json"
+    checkpoint_path = models_dir / "t8_model_best.pt"
+    train_log_csv = paths["metrics"] / "t8_training_history.csv"
+
+    if selected_cfg_path.exists() and checkpoint_path.exists() and train_log_csv.exists():
+        logger.info("T8 training artifacts already exist; skipping retraining")
+        return {
+            "selected_config": selected_cfg_path.as_posix(),
+            "checkpoint": checkpoint_path.as_posix(),
+            "training_history_csv": train_log_csv.as_posix(),
+            "device": device_str,
+            "skipped": True,
+        }
+
+    t_stage_start = time.time()
+    total_budget_s = float(time_budget_minutes) * 60.0
+
+    candidates = []
+    for H in grid_horizons:
+        for th in grid_thetas:
+            candidates.append((int(H), float(th)))
+    candidates = candidates[: max(1, min(6, len(candidates)))]
+
+    best = {"H": None, "theta": None, "val_macro_f1": -1.0, "npz_path": None, "summary_path": None}
+    grid_rows = []
+
+    grid_seed = int(seeds[0]) if seeds else 42
+
+    for (H, th) in candidates:
+        if (time.time() - t_stage_start) > (0.6 * total_budget_s):
+            logger.warning("Stopping grid search early due to time budget")
+            break
+
+        ds = build_dataset_t5(
+            paths=paths,
+            logger=logger,
+            db_path=db_path,
+            series_ids=series_ids,
+            lookback=lookback,
+            horizon=int(H),
+            theta=float(th),
+        )
+        loaded = _load_seq_npz(ds["npz_path"], logger)
+
+        remaining = total_budget_s - (time.time() - t_stage_start)
+        per_cfg_budget = max(60.0, min(240.0, remaining * 0.2))
+
+        tr = _train_one_seed_torch(
+            X_train=loaded["X_train"],
+            y_train=loaded["y_train"],
+            X_val=loaded["X_val"],
+            y_val=loaded["y_val"],
+            seed=int(grid_seed),
+            time_budget_s=float(per_cfg_budget),
+            device_str=device_str,
+            logger=logger,
+        )
+
+        val_f1 = float(tr["best_val_macro_f1"])
+        grid_rows.append({"H": int(H), "theta": float(th), "val_macro_f1": float(val_f1), "npz_path": ds["npz_path"]})
+
+        if val_f1 > float(best["val_macro_f1"]):
+            best = {"H": int(H), "theta": float(th), "val_macro_f1": float(val_f1), "npz_path": ds["npz_path"], "summary_path": ds["summary_path"]}
+
+    if best["H"] is None:
+        best = {"H": 5, "theta": 0.005, "val_macro_f1": -1.0, "npz_path": None, "summary_path": None}
+
+    if best["npz_path"] is None:
+        ds_best = build_dataset_t5(
+            paths=paths,
+            logger=logger,
+            db_path=db_path,
+            series_ids=series_ids,
+            lookback=lookback,
+            horizon=int(best["H"]),
+            theta=float(best["theta"]),
+        )
+        best["npz_path"] = ds_best["npz_path"]
+        best["summary_path"] = ds_best["summary_path"]
+
+    loaded = _load_seq_npz(str(best["npz_path"]), logger)
+
+    X_train = loaded["X_train"]
+    y_train = loaded["y_train"]
+    X_val = loaded["X_val"]
+    y_val = loaded["y_val"]
+
+    seed_rows = []
+    all_hist = []
+    best_overall = {"seed": None, "val_macro_f1": -1.0, "state_dict": None, "mu": None, "sd": None, "history": None}
+
+    remaining_total = total_budget_s - (time.time() - t_stage_start)
+    per_seed_budget = max(120.0, min(420.0, remaining_total / max(1, len(seeds))))
+
+    for s in seeds:
+        if (time.time() - t_stage_start) > total_budget_s:
+            logger.warning("Total T8 training budget exhausted before finishing all seeds")
+            break
+
+        tr = _train_one_seed_torch(
+            X_train=X_train,
+            y_train=y_train,
+            X_val=X_val,
+            y_val=y_val,
+            seed=int(s),
+            time_budget_s=float(per_seed_budget),
+            device_str=device_str,
+            logger=logger,
+        )
+        seed_rows.append({"seed": int(s), "best_val_macro_f1": float(tr["best_val_macro_f1"])})
+
+        for h in tr["history"]:
+            h2 = dict(h)
+            h2["seed"] = int(s)
+            h2["H"] = int(best["H"])
+            h2["theta"] = float(best["theta"])
+            all_hist.append(h2)
+
+        if float(tr["best_val_macro_f1"]) > float(best_overall["val_macro_f1"]):
+            best_overall = {
+                "seed": int(s),
+                "val_macro_f1": float(tr["best_val_macro_f1"]),
+                "state_dict": tr["state_dict"],
+                "mu": tr["mu"],
+                "sd": tr["sd"],
+                "history": tr["history"],
+            }
+
+    pd.DataFrame(all_hist).to_csv(train_log_csv, index=False)
+
+    save_obj = {
+        "state_dict": best_overall["state_dict"],
+        "mu": np.asarray(best_overall["mu"], dtype=float),
+        "sd": np.asarray(best_overall["sd"], dtype=float),
+        "config": {
+            "lookback": int(lookback),
+            "H": int(best["H"]),
+            "theta": float(best["theta"]),
+            "series_ids": list(series_ids),
+            "device": device_str,
+            "label_mapping": {"0": "Sell", "1": "Hold", "2": "Buy"},
+        },
+        "selected_by": {
+            "grid": grid_rows,
+            "best_grid_val_macro_f1": float(best["val_macro_f1"]),
+            "seed_results": seed_rows,
+            "best_seed": int(best_overall["seed"]) if best_overall["seed"] is not None else None,
+        },
+        "generated_at_utc": utc_now_iso(),
+    }
+
+    torch.save(save_obj, checkpoint_path.as_posix())
+
+    selected_cfg = {
+        "generated_at_utc": utc_now_iso(),
+        "selected": {
+            "lookback": int(lookback),
+            "H": int(best["H"]),
+            "theta": float(best["theta"]),
+            "series_ids": list(series_ids),
+        },
+        "selection": {
+            "grid": grid_rows,
+            "best_grid_val_macro_f1": float(best["val_macro_f1"]),
+        },
+        "stability": {
+            "seeds": [int(s) for s in seeds],
+            "seed_results": seed_rows,
+        },
+        "artifacts": {
+            "checkpoint": checkpoint_path.as_posix(),
+            "training_history_csv": train_log_csv.as_posix(),
+            "dataset_npz": str(best["npz_path"]),
+            "dataset_summary": str(best["summary_path"]),
+        },
+    }
+    _write_json(selected_cfg_path, selected_cfg)
+
+    logger.info("T8 selected (H,theta)=(%d, %.6f)", int(best["H"]), float(best["theta"]))
+    logger.info("T8 wrote checkpoint: %s", checkpoint_path.as_posix())
+    logger.info("T8 wrote config: %s", selected_cfg_path.as_posix())
+
+    return {
+        "selected_config": selected_cfg_path.as_posix(),
+        "checkpoint": checkpoint_path.as_posix(),
+        "training_history_csv": train_log_csv.as_posix(),
+        "device": device_str,
+        "skipped": False,
+    }
+
+
+def run_evaluation_t8(
+    paths: Dict[str, Path],
+    logger: logging.Logger,
+    db_path: str,
+    checkpoint_path: str,
+) -> Dict[str, Any]:
+    """T8: Evaluate once on test split, compute baselines, and run a coded backtest."""
+    torch = _require_torch(logger)
+    np = _require_numpy(logger)
+    pd = _require_pandas(logger)
+
+    metrics_dir = paths["metrics"]
+    figs_dir = paths["figures"]
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    figs_dir.mkdir(parents=True, exist_ok=True)
+
+    out_json = metrics_dir / "t8_test_results.json"
+    out_csv = metrics_dir / "t8_test_results_table.csv"
+
+    if out_json.exists() and out_csv.exists():
+        logger.info("T8 test results already exist; skipping test evaluation")
+        return {"test_results_json": out_json.as_posix(), "test_results_csv": out_csv.as_posix(), "skipped": True}
+
+    if not Path(checkpoint_path).exists():
+        raise RuntimeError(f"Checkpoint not found: {checkpoint_path}")
+
+    # PyTorch 2.6 changed torch.load default weights_only=True, which blocks loading
+    # non-tensor objects (e.g., numpy arrays) in our checkpoint. This checkpoint is
+    # created locally by this pipeline, so it is trusted.
+    try:
+        obj = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    except TypeError:
+        # Older torch versions may not support weights_only.
+        obj = torch.load(checkpoint_path, map_location="cpu")
+    cfg = obj.get("config", {})
+    mu = obj.get("mu")
+    sd = obj.get("sd")
+    state = obj.get("state_dict")
+
+    if state is None or mu is None or sd is None:
+        raise RuntimeError("Checkpoint missing required fields (state_dict/mu/sd)")
+
+    series_ids = cfg.get("series_ids", [])
+    lookback = int(cfg.get("lookback", 60))
+    H = int(cfg.get("H", 5))
+    theta = float(cfg.get("theta", 0.005))
+
+    ds = build_dataset_t5(
+        paths=paths,
+        logger=logger,
+        db_path=db_path,
+        series_ids=series_ids,
+        lookback=lookback,
+        horizon=H,
+        theta=theta,
+    )
+    loaded = _load_seq_npz(ds["npz_path"], logger)
+
+    X_test = loaded["X_test"]
+    y_test = loaded["y_test"]
+    d_test = [str(x) for x in loaded["d_test"].tolist()]
+
+    device_str = str(cfg.get("device", "cpu"))
+
+    y_pred = _predict_torch(state, mu, sd, X_test, device_str=device_str, logger=logger)
+
+    y_true_list = [int(x) for x in y_test.tolist()]
+    model_acc = _accuracy(y_true_list, y_pred)
+    model_f1 = _macro_f1(y_true_list, y_pred)
+    cm = _confusion_3(y_true_list, y_pred)
+
+    cm_path = figs_dir / "t8_confusion_matrix_test.png"
+    _save_confusion_plot(cm_path, cm, title="T8 Confusion Matrix (Test 2025)")
+
+    hold_pred = [1 for _ in y_pred]
+    hold_acc = _accuracy(y_true_list, hold_pred)
+    hold_f1 = _macro_f1(y_true_list, hold_pred)
+
+    ma_actions = _ma_crossover_actions(db_path=db_path, dates=d_test, short_w=10, long_w=50, logger=logger)
+    ma_acc = _accuracy(y_true_list, ma_actions)
+    ma_f1 = _macro_f1(y_true_list, ma_actions)
+
+    closes = _read_close_series_for_dates(db_path=db_path, dates=d_test, logger=logger)
+
+    bench_actions = [2 for _ in d_test]
+
+    cost_rate = 0.0005
+    eq_model = _compute_equity_curve(d_test, closes, y_pred, cost_rate=cost_rate)
+    eq_bench = _compute_equity_curve(d_test, closes, bench_actions, cost_rate=0.0)
+
+    eq_path = figs_dir / "t8_equity_curve_test.png"
+    _save_equity_plot(eq_path, eq_model["dates"], eq_model["equity"], eq_bench["equity"], title="T8 Backtest (Test 2025)")
+
+    rows = [
+        {"model": "LSTMPolicyNet", "split": "test", "accuracy": float(model_acc), "macro_f1": float(model_f1)},
+        {"model": "AlwaysHold", "split": "test", "accuracy": float(hold_acc), "macro_f1": float(hold_f1)},
+        {"model": "MACrossover(10,50)", "split": "test", "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
+    ]
+    pd.DataFrame(rows).to_csv(out_csv, index=False)
+
+    out = {
+        "generated_at_utc": utc_now_iso(),
+        "config": {"lookback": lookback, "H": H, "theta": float(theta), "series_ids": list(series_ids)},
+        "metrics": {
+            "lstm_policy": {"accuracy": float(model_acc), "macro_f1": float(model_f1), "confusion": cm},
+            "always_hold": {"accuracy": float(hold_acc), "macro_f1": float(hold_f1)},
+            "ma_crossover": {"short": 10, "long": 50, "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
+        },
+        "backtest": {
+            "transaction_cost_rate": float(cost_rate),
+            "equity_final_policy": float(eq_model["equity"][-1]) if eq_model["equity"] else None,
+            "equity_final_buy_hold": float(eq_bench["equity"][-1]) if eq_bench["equity"] else None,
+            "equity_curve_plot": eq_path.as_posix(),
+        },
+        "artifacts": {
+            "results_table_csv": out_csv.as_posix(),
+            "confusion_plot": cm_path.as_posix(),
+            "equity_plot": eq_path.as_posix(),
+            "dataset_npz": ds["npz_path"],
+            "dataset_summary": ds["summary_path"],
+        },
+        "notes": [
+            "Test evaluation is written once; subsequent pipeline runs will not overwrite it unless you delete the results files.",
+            "Backtest uses close-to-close returns and applies transaction costs on position changes.",
+        ],
+    }
+
+    _write_json(out_json, out)
+    logger.info("T8 wrote test results: %s", out_json.as_posix())
+    logger.info("T8 wrote results table: %s", out_csv.as_posix())
+
+    return {"test_results_json": out_json.as_posix(), "test_results_csv": out_csv.as_posix(), "skipped": False}
 
 
 def run_feature_analysis_t7(
@@ -1747,14 +2493,51 @@ def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> 
     logger.info("T7 feature analysis summary: %s", t7_result["summary_json"])
     end_stage(logger, "analyse_data_and_save_plots", t0)
 
-    # 6) Train model
+    # 6) Train model (T8)
     t0 = log_stage(logger, "train_model")
-    # TODO: train DNN (Linear->LSTM->LSTM->Linear + policy head), save checkpoint under paths["models"]
+    t8_train = run_training_t8(
+        paths=paths,
+        logger=logger,
+        db_path=str(result["db_path"]),
+        series_ids=[
+            "VIXCLS",
+            "NASDAQCOM",
+            "DGS10",
+            "DFF",
+            "CPIAUCSL",
+            "UNRATE",
+            "ICSA",
+        ],
+        lookback=60,
+        grid_horizons=[1, 5, 10],
+        grid_thetas=[0.0025, 0.005],
+        time_budget_minutes=15,
+        seeds=[42, 43, 44],
+    )
+    logger.info(
+        "T8 training done: config=%s checkpoint=%s history=%s device=%s skipped=%s",
+        t8_train["selected_config"],
+        t8_train["checkpoint"],
+        t8_train["training_history_csv"],
+        t8_train.get("device"),
+        t8_train.get("skipped"),
+    )
     end_stage(logger, "train_model", t0)
 
-    # 7) Evaluate model
+    # 7) Evaluate model (T8) — test once, baselines + backtest
     t0 = log_stage(logger, "evaluate_model")
-    # TODO: compute metrics, baselines; save outputs under paths["metrics"]
+    t8_eval = run_evaluation_t8(
+        paths=paths,
+        logger=logger,
+        db_path=str(result["db_path"]),
+        checkpoint_path=str(t8_train["checkpoint"]),
+    )
+    logger.info(
+        "T8 evaluation done: results_json=%s results_csv=%s skipped=%s",
+        t8_eval["test_results_json"],
+        t8_eval["test_results_csv"],
+        t8_eval.get("skipped"),
+    )
     end_stage(logger, "evaluate_model", t0)
 
     # Write "proof of run" metadata artifact
