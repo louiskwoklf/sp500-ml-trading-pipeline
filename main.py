@@ -1025,31 +1025,31 @@ def _macro_f1(y_true, y_pred) -> float:
     return float(sum(f1s) / len(f1s))
 
 
-def _nearest_centroid_fit(X, y):
-    """Fit a simple nearest-centroid classifier. Returns (centroids, classes)."""
-    np = __import__("numpy")
-    classes = np.unique(y)
-    centroids = {}
-    for c in classes:
-        centroids[int(c)] = X[y == c].mean(axis=0)
-    return centroids, classes
+# def _nearest_centroid_fit(X, y):
+#     """Fit a simple nearest-centroid classifier. Returns (centroids, classes)."""
+#     np = __import__("numpy")
+#     classes = np.unique(y)
+#     centroids = {}
+#     for c in classes:
+#         centroids[int(c)] = X[y == c].mean(axis=0)
+#     return centroids, classes
 
 
-def _nearest_centroid_predict(X, centroids, classes):
-    """Predict using nearest centroid (euclidean distance)."""
-    np = __import__("numpy")
-    preds = []
-    for row in X:
-        best_c = None
-        best_d = None
-        for c in classes:
-            c_int = int(c)
-            d = float(np.sum((row - centroids[c_int]) ** 2))
-            if best_d is None or d < best_d:
-                best_d = d
-                best_c = c_int
-        preds.append(int(best_c) if best_c is not None else 1)
-    return preds
+# def _nearest_centroid_predict(X, centroids, classes):
+#     """Predict using nearest centroid (euclidean distance)."""
+#     np = __import__("numpy")
+#     preds = []
+#     for row in X:
+#         best_c = None
+#         best_d = None
+#         for c in classes:
+#             c_int = int(c)
+#             d = float(np.sum((row - centroids[c_int]) ** 2))
+#             if best_d is None or d < best_d:
+#                 best_d = d
+#                 best_c = c_int
+#         preds.append(int(best_c) if best_c is not None else 1)
+#     return preds
 
 
 def _standardize_train_apply(X_train, X_other):
@@ -1059,6 +1059,102 @@ def _standardize_train_apply(X_train, X_other):
     sd = X_train.std(axis=0)
     sd = np.where(sd == 0, 1.0, sd)
     return (X_train - mu) / sd, (X_other - mu) / sd
+
+
+def _train_linear_probe_torch(
+    X_train,
+    y_train,
+    X_val,
+    y_val,
+    seed: int,
+    max_epochs: int,
+    patience: int,
+    logger: logging.Logger,
+):
+    """Train a deterministic multinomial logistic-regression probe in PyTorch.
+
+    Train on TRAIN only. Select by VAL macro-F1. This replaces the nearest-centroid proxy.
+    """
+    torch = _require_torch(logger)
+    np = _require_numpy(logger)
+
+    set_global_seeds(int(seed), logger)
+
+    device = torch.device("cpu")  # deterministic + tiny model
+
+    Xtr = torch.tensor(np.asarray(X_train, dtype=float), dtype=torch.float32, device=device)
+    ytr = torch.tensor(np.asarray(y_train, dtype=int), dtype=torch.long, device=device)
+    Xva = torch.tensor(np.asarray(X_val, dtype=float), dtype=torch.float32, device=device)
+    yva = torch.tensor(np.asarray(y_val, dtype=int), dtype=torch.long, device=device)
+
+    n_features = int(Xtr.shape[1])
+    model = torch.nn.Linear(n_features, 3, bias=True).to(device)
+
+    # Train-only inverse-frequency class weights (normalized mean=1)
+    counts = np.bincount(np.asarray(y_train, dtype=int), minlength=3).astype(float)
+    safe = np.maximum(counts, 1.0)
+    w = (safe.sum() / (3.0 * safe))
+    w = w / max(1e-12, float(w.mean()))
+    w_t = torch.tensor(w, dtype=torch.float32, device=device)
+
+    try:
+        crit = torch.nn.CrossEntropyLoss(weight=w_t, label_smoothing=0.0)
+    except TypeError:
+        crit = torch.nn.CrossEntropyLoss(weight=w_t)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=5e-3, weight_decay=1e-4)
+
+    best_f1 = -1.0
+    best_state = None
+    no_improve = 0
+
+    for _epoch in range(1, int(max_epochs) + 1):
+        model.train()
+        opt.zero_grad()
+        logits = model(Xtr)
+        loss = crit(logits, ytr)
+        loss.backward()
+        opt.step()
+
+        model.eval()
+        with torch.no_grad():
+            va_logits = model(Xva)
+            va_pred = va_logits.argmax(dim=-1).detach().cpu().numpy().astype(int).tolist()
+        va_true = yva.detach().cpu().numpy().astype(int).tolist()
+        va_f1 = float(_macro_f1(va_true, va_pred))
+
+        if va_f1 > best_f1 + 1e-12:
+            best_f1 = float(va_f1)
+            best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+            no_improve = 0
+        else:
+            no_improve += 1
+
+        if no_improve >= int(patience):
+            break
+
+    if best_state is None:
+        best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+
+    return {"best_val_macro_f1": float(best_f1), "state_dict": best_state}
+
+
+def _predict_linear_probe_torch(state_dict, X, logger: logging.Logger):
+    """Predict with a trained linear probe."""
+    torch = _require_torch(logger)
+    np = _require_numpy(logger)
+
+    device = torch.device("cpu")
+    X_t = torch.tensor(np.asarray(X, dtype=float), dtype=torch.float32, device=device)
+
+    model = torch.nn.Linear(int(X_t.shape[1]), 3, bias=True).to(device)
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    with torch.no_grad():
+        logits = model(X_t)
+        pred = logits.argmax(dim=-1).detach().cpu().numpy().astype(int).tolist()
+    return [int(x) for x in pred]
 
 
 def _save_barplot(path: Path, labels: Sequence[str], values: Sequence[float], title: str, xlabel: str, ylabel: str, top_k: int = 30) -> None:
@@ -1222,41 +1318,128 @@ def _save_confusion_plot(path: Path, cm, title: str) -> None:
 
 
 def _policy_actions_from_logits(logits):
-    """Policy layer: map logits -> action labels in {0,1,2}."""
+    """Legacy policy layer: argmax over logits -> action labels in {0,1,2}.
+
+    Note: the main pipeline now supports a calibrated decision rule (sell-gating)
+    applied on softmax probabilities to reduce false sells.
+    """
     return logits.argmax(dim=-1)
 
 
-def _action_to_position(action: int) -> int:
-    """Map action label to trading position."""
-    if int(action) == 2:
+# New: Decision rule helper for calibrated long-only actions
+def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float]] = None):
+    """Map class probabilities -> actions {0,1,2} using a long-only decision rule.
+
+    Default behavior is argmax. If `decision_rule` is provided with type `sell_gate`,
+    it applies a stricter Sell condition to reduce false sells.
+
+    decision_rule keys (all floats):
+      - sell_prob_threshold: minimum P(Sell) required to output Sell
+      - sell_margin: minimum margin P(Sell) - max(P(Hold), P(Buy))
+      - buy_prob_threshold: optional minimum P(Buy) to output Buy (default 0.0)
+      - buy_margin: optional margin P(Buy) - P(Hold) to output Buy (default 0.0)
+
+    If Sell condition fails, the rule defaults to choosing between Hold/Buy.
+    """
+    import torch
+    if decision_rule is None:
+        return probs.argmax(dim=-1)
+
+    rule_type = str(decision_rule.get("type", "sell_gate"))
+    if rule_type != "sell_gate":
+        return probs.argmax(dim=-1)
+
+    # Defaults favor fewer sells.
+    sell_thr = float(decision_rule.get("sell_prob_threshold", 0.55))
+    sell_margin = float(decision_rule.get("sell_margin", 0.05))
+    buy_thr = float(decision_rule.get("buy_prob_threshold", 0.0))
+    buy_margin = float(decision_rule.get("buy_margin", 0.0))
+
+    p_sell = probs[:, 0]
+    p_hold = probs[:, 1]
+    p_buy = probs[:, 2]
+
+    sell_ok = (p_sell >= sell_thr) & ((p_sell - torch.maximum(p_hold, p_buy)) >= sell_margin)
+    buy_ok = (p_buy >= buy_thr) & ((p_buy - p_hold) >= buy_margin)
+
+    # If sell is not triggered, choose between Hold and Buy (long-only).
+    actions = torch.where(
+        sell_ok,
+        torch.zeros_like(p_sell, dtype=torch.long),
+        torch.where(buy_ok, torch.full_like(p_sell, 2, dtype=torch.long), torch.ones_like(p_sell, dtype=torch.long))
+    )
+    return actions
+
+
+def _apply_action_long_only(prev_pos: int, action: int) -> int:
+    """Apply a Buy/Hold/Sell action to a *long-only* position state.
+
+    Position state:
+    - 0 = flat (no SPY exposure)
+    - 1 = long (fully invested in SPY)
+
+    Action labels (dataset convention):
+    - 0 = Sell  -> exit to flat
+    - 1 = Hold  -> keep current position
+    - 2 = Buy   -> enter/keep long
+
+    Notes:
+    - Repeated Buy when already long is a no-op (equivalent to Hold).
+    - Repeated Sell when already flat is a no-op (equivalent to Hold).
+    - Shorting/leverage is NOT used (assignment brief does not specify it).
+    """
+    a = int(action)
+    p = int(prev_pos)
+    if a == 2:
         return 1
-    if int(action) == 0:
-        return -1
-    return 0
+    if a == 0:
+        return 0
+    return 1 if p == 1 else 0
 
 
 def _compute_equity_curve(dates: Sequence[str], closes: Sequence[float], actions: Sequence[int], cost_rate: float):
-    """Backtest equity curve using close-to-close returns and transaction costs on position changes."""
+    """Backtest a long-only equity curve.
+
+    Framing:
+    - We assume the policy chooses an action at each date `t` using information up to the close of `t`.
+    - The resulting position is held over the next close-to-close interval (t -> t+1).
+
+    Transaction costs:
+    - `cost_rate` is applied *once per position change* (enter or exit).
+    - No cost is charged for no-op repeated actions.
+
+    Returns dict with keys: dates, equity, positions.
+    """
     if len(dates) != len(closes) or len(dates) != len(actions):
         raise RuntimeError("Backtest inputs must have same length")
     if len(dates) < 2:
         return {"dates": list(dates), "equity": [1.0], "positions": [0]}
 
     equity = [1.0]
-    positions = []
-    prev_pos = 0
+    positions: List[int] = []
+    prev_pos = 0  # start flat
 
     for i in range(len(dates) - 1):
-        pos = _action_to_position(int(actions[i]))
-        positions.append(pos)
-        ret = (float(closes[i + 1]) / float(closes[i])) - 1.0
-        turnover = abs(pos - prev_pos)
-        cost = float(cost_rate) * float(turnover)
-        pnl = float(pos) * float(ret) - cost
-        equity.append(float(equity[-1] * (1.0 + pnl)))
-        prev_pos = pos
+        # Decide position for interval (t -> t+1) based on action at t
+        pos = _apply_action_long_only(prev_pos, int(actions[i]))
+        positions.append(int(pos))
 
-    positions.append(prev_pos)
+        c0 = float(closes[i])
+        c1 = float(closes[i + 1])
+        if (c0 != c0) or (c1 != c1) or c0 <= 0.0 or c1 <= 0.0:
+            # Missing/invalid close; skip return contribution but still apply any trade cost.
+            ret = 0.0
+        else:
+            ret = (c1 / c0) - 1.0
+
+        traded = 1 if int(pos) != int(prev_pos) else 0
+        cost = float(cost_rate) * float(traded)
+
+        pnl = float(pos) * float(ret) - float(cost)
+        equity.append(float(equity[-1] * (1.0 + pnl)))
+        prev_pos = int(pos)
+
+    positions.append(int(prev_pos))
     return {"dates": list(dates), "equity": equity, "positions": positions}
 
 
@@ -1305,7 +1488,15 @@ def _read_close_series_for_dates(db_path: str, dates: Sequence[str], logger: log
 
 
 def _ma_crossover_actions(db_path: str, dates: Sequence[str], short_w: int, long_w: int, logger: logging.Logger):
-    """Moving-average crossover baseline producing actions in {0,1,2}."""
+    """Moving-average crossover baseline producing actions in {0,1,2} (long-only).
+
+    Interpretation:
+    - If short MA > long MA => action=2 (Buy / be long)
+    - If short MA < long MA => action=0 (Sell / be flat)
+    - Else or insufficient history => action=1 (Hold)
+
+    Note: This baseline does NOT short; it simply toggles between flat and long.
+    """
     pd = _require_pandas(logger)
 
     conn = _sqlite_connect(Path(db_path))
@@ -1361,11 +1552,48 @@ def _train_one_seed_torch(
     Xva_t = torch.tensor(Xva_s, dtype=torch.float32)
     yva_t = torch.tensor(y_val.astype(int), dtype=torch.long)
 
+    # --- Class-imbalance handling (train only) ---
+    # Compute inverse-frequency class weights from the TRAIN split and use them in CE loss.
+    # This is a standard, defensible fix for collapsing to a dominant class.
+    counts_tr = np.bincount(y_train.astype(int), minlength=3)
+    counts_va = np.bincount(y_val.astype(int), minlength=3)
+    logger.info("T8 class counts (train): sell=%d hold=%d buy=%d", int(counts_tr[0]), int(counts_tr[1]), int(counts_tr[2]))
+    logger.info("T8 class counts (val):   sell=%d hold=%d buy=%d", int(counts_va[0]), int(counts_va[1]), int(counts_va[2]))
+
+    # Inverse frequency weights, normalized to mean=1.0
+    safe = np.maximum(counts_tr.astype(float), 1.0)
+    w = (safe.sum() / (3.0 * safe))
+    w = w / max(1e-12, float(w.mean()))
+    class_w_t = torch.tensor(w, dtype=torch.float32).to(device)
+    logger.info("T8 class weights (train, normalized inv-freq): %s", [float(x) for x in w.tolist()])
+
+    # Optionally use a weighted sampler to roughly balance minibatches.
+    # Keep this deterministic via a seeded generator.
+    imbalance_ratio = float(safe.max() / max(1.0, safe.min()))
+
     batch_size = 64
     train_ds = _SeqDataset(Xtr_t, ytr_t)
     val_ds = _SeqDataset(Xva_t, yva_t)
 
-    train_loader = torch.utils.data.DataLoader(train_ds, batch_size=batch_size, shuffle=True)
+    gen = torch.Generator()
+    gen.manual_seed(int(seed))
+
+    if imbalance_ratio >= 2.0:
+        inv_freq = 1.0 / safe
+        sample_w = inv_freq[y_train.astype(int)]
+        sample_w_t = torch.tensor(sample_w, dtype=torch.float32)
+        sampler = torch.utils.data.WeightedRandomSampler(
+            weights=sample_w_t,
+            num_samples=int(len(sample_w_t)),
+            replacement=True,
+            generator=gen,
+        )
+        train_loader = torch.utils.data.DataLoader(train_ds, batch_size=batch_size, sampler=sampler, shuffle=False)
+        logger.info("Using WeightedRandomSampler (imbalance_ratio=%.2f)", imbalance_ratio)
+    else:
+        train_loader = torch.utils.data.DataLoader(train_ds, batch_size=batch_size, shuffle=True, generator=gen)
+        logger.info("Using shuffled DataLoader (imbalance_ratio=%.2f)", imbalance_ratio)
+
     val_loader = torch.utils.data.DataLoader(val_ds, batch_size=batch_size, shuffle=False)
 
     class LSTMPolicyNet(torch.nn.Module):
@@ -1389,7 +1617,12 @@ def _train_one_seed_torch(
 
     model = LSTMPolicyNet(n_features=int(X_train.shape[-1])).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
-    crit = torch.nn.CrossEntropyLoss()
+    # Weighted CE to mitigate class imbalance (weights derived from train split).
+    try:
+        crit = torch.nn.CrossEntropyLoss(weight=class_w_t, label_smoothing=0.0)
+    except TypeError:
+        # Older torch versions may not support label_smoothing.
+        crit = torch.nn.CrossEntropyLoss(weight=class_w_t)
 
     t_start = time.time()
     history = []
@@ -1467,6 +1700,9 @@ def _train_one_seed_torch(
         "state_dict": best_state,
         "mu": np.asarray(mu, dtype=float),
         "sd": np.asarray(sd, dtype=float),
+        "class_counts_train": [int(x) for x in counts_tr.tolist()],
+        "class_counts_val": [int(x) for x in counts_va.tolist()],
+        "class_weights": [float(x) for x in w.tolist()],
     }
 
 
@@ -1477,6 +1713,7 @@ def _predict_torch(
     X,
     device_str: str,
     logger: logging.Logger,
+    decision_rule: Optional[Dict[str, float]] = None,
 ):
     """Predict actions using a saved state dict and train normalization."""
     torch = _require_torch(logger)
@@ -1508,8 +1745,140 @@ def _predict_torch(
 
     with torch.no_grad():
         logits = model(X_t)
-        acts = _policy_actions_from_logits(logits).detach().cpu().numpy().tolist()
+        probs = torch.softmax(logits, dim=-1)
+        acts_t = _actions_from_probs_long_only(probs, decision_rule=decision_rule)
+        acts = acts_t.detach().cpu().numpy().tolist()
     return [int(a) for a in acts]
+
+
+# Calibrate sell-gating rule on validation set (for checkpoint config)
+def _calibrate_sell_gate_on_val(
+    state_dict,
+    mu,
+    sd,
+    X_val,
+    y_val,
+    device_str: str,
+    logger: logging.Logger,
+) -> Dict[str, Any]:
+    """Calibrate a sell-gating decision rule using ONLY validation data.
+
+    We grid-search (sell_prob_threshold, sell_margin) to maximize validation macro-F1.
+    If multiple settings tie on macro-F1, prefer the one with fewer false-sell errors.
+
+    Returns a dict suitable for storing in checkpoint config under `decision_rule`.
+    """
+    torch = _require_torch(logger)
+    np = _require_numpy(logger)
+
+    device = torch.device(device_str)
+
+    class LSTMPolicyNet(torch.nn.Module):
+        def __init__(self, n_features: int):
+            super().__init__()
+            self.inp = torch.nn.Linear(n_features, 128)
+            self.act = torch.nn.ReLU()
+            self.lstm = torch.nn.LSTM(input_size=128, hidden_size=128, num_layers=2, batch_first=True)
+            self.fc = torch.nn.Linear(128, 128)
+            self.out = torch.nn.Linear(128, 3)
+
+        def forward(self, x):
+            z = self.act(self.inp(x))
+            z, _ = self.lstm(z)
+            z_last = z[:, -1, :]
+            z2 = self.act(self.fc(z_last))
+            return self.out(z2)
+
+    model = LSTMPolicyNet(n_features=int(X_val.shape[-1])).to(device)
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    Xs = (X_val - mu) / sd
+    X_t = torch.tensor(Xs, dtype=torch.float32).to(device)
+    y_true = [int(x) for x in np.asarray(y_val, dtype=int).tolist()]
+
+    with torch.no_grad():
+        logits = model(X_t)
+        probs = torch.softmax(logits, dim=-1).detach().cpu()
+
+    # Grid: start near argmax behavior but allow stricter sells.
+    thr_grid = [0.33, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
+    margin_grid = [0.00, 0.02, 0.05, 0.08, 0.10, 0.15, 0.20]
+
+    best = {
+        "type": "sell_gate",
+        "sell_prob_threshold": 0.0,
+        "sell_margin": 0.0,
+        "buy_prob_threshold": 0.0,
+        "buy_margin": 0.0,
+        "val_macro_f1": -1.0,
+        "val_false_sells": None,
+        "val_pred_sell": None,
+    }
+
+    # Baseline argmax
+    base_pred = probs.argmax(dim=-1).numpy().tolist()
+    best["val_macro_f1"] = float(_macro_f1(y_true, base_pred))
+    # false sells: pred=Sell (0) when true!=Sell
+    best["val_false_sells"] = int(sum(1 for yt, yp in zip(y_true, base_pred) if yp == 0 and yt != 0))
+    best["val_pred_sell"] = int(sum(1 for yp in base_pred if yp == 0))
+
+    for thr in thr_grid:
+        for mar in margin_grid:
+            rule = {
+                "type": "sell_gate",
+                "sell_prob_threshold": float(thr),
+                "sell_margin": float(mar),
+                "buy_prob_threshold": 0.0,
+                "buy_margin": 0.0,
+            }
+            acts_t = _actions_from_probs_long_only(probs, decision_rule=rule)
+            y_pred = acts_t.numpy().tolist()
+            mf1 = float(_macro_f1(y_true, y_pred))
+            false_sells = int(sum(1 for yt, yp in zip(y_true, y_pred) if yp == 0 and yt != 0))
+            pred_sell = int(sum(1 for yp in y_pred if yp == 0))
+
+            better = False
+            if mf1 > float(best["val_macro_f1"]):
+                better = True
+            elif abs(mf1 - float(best["val_macro_f1"])) < 1e-12:
+                # Tie-break: reduce false sells; then reduce total sells.
+                if best["val_false_sells"] is None or false_sells < int(best["val_false_sells"]):
+                    better = True
+                elif false_sells == int(best["val_false_sells"]) and best["val_pred_sell"] is not None and pred_sell < int(best["val_pred_sell"]):
+                    better = True
+
+            if better:
+                best.update(
+                    {
+                        "sell_prob_threshold": float(thr),
+                        "sell_margin": float(mar),
+                        "val_macro_f1": float(mf1),
+                        "val_false_sells": int(false_sells),
+                        "val_pred_sell": int(pred_sell),
+                    }
+                )
+
+    logger.info(
+        "T8 calibrated decision_rule (val): sell_thr=%.2f sell_margin=%.2f val_macro_f1=%.4f false_sells=%s pred_sell=%s",
+        float(best["sell_prob_threshold"]),
+        float(best["sell_margin"]),
+        float(best["val_macro_f1"]),
+        str(best["val_false_sells"]),
+        str(best["val_pred_sell"]),
+    )
+
+    return {
+        "type": "sell_gate",
+        "sell_prob_threshold": float(best["sell_prob_threshold"]),
+        "sell_margin": float(best["sell_margin"]),
+        "buy_prob_threshold": 0.0,
+        "buy_margin": 0.0,
+        "calibrated_on": "val",
+        "val_macro_f1": float(best["val_macro_f1"]),
+        "val_false_sells": int(best["val_false_sells"]) if best["val_false_sells"] is not None else None,
+        "val_pred_sell": int(best["val_pred_sell"]) if best["val_pred_sell"] is not None else None,
+    }
 
 
 def run_training_t8(
@@ -1663,6 +2032,22 @@ def run_training_t8(
 
     pd.DataFrame(all_hist).to_csv(train_log_csv, index=False)
 
+    decision_rule = None
+    if best_overall.get("state_dict") is not None and best_overall.get("mu") is not None and best_overall.get("sd") is not None:
+        try:
+            decision_rule = _calibrate_sell_gate_on_val(
+                state_dict=best_overall["state_dict"],
+                mu=best_overall["mu"],
+                sd=best_overall["sd"],
+                X_val=X_val,
+                y_val=y_val,
+                device_str=device_str,
+                logger=logger,
+            )
+        except Exception as exc:
+            logger.warning("T8 decision rule calibration failed; falling back to argmax. Error: %s", str(exc))
+            decision_rule = None
+
     save_obj = {
         "state_dict": best_overall["state_dict"],
         "mu": np.asarray(best_overall["mu"], dtype=float),
@@ -1674,6 +2059,12 @@ def run_training_t8(
             "series_ids": list(series_ids),
             "device": device_str,
             "label_mapping": {"0": "Sell", "1": "Hold", "2": "Buy"},
+            "decision_rule": decision_rule if decision_rule is not None else {"type": "argmax"},
+            "loss": {
+                "type": "CrossEntropyLoss",
+                "class_weighting": "inverse_frequency_from_train_split_normalized",
+                "weighted_sampler": "WeightedRandomSampler_if_imbalance_ratio_ge_2",
+            },
         },
         "selected_by": {
             "grid": grid_rows,
@@ -1759,6 +2150,7 @@ def run_evaluation_t8(
         # Older torch versions may not support weights_only.
         obj = torch.load(checkpoint_path, map_location="cpu")
     cfg = obj.get("config", {})
+    decision_rule = cfg.get("decision_rule", {"type": "argmax"})
     mu = obj.get("mu")
     sd = obj.get("sd")
     state = obj.get("state_dict")
@@ -1788,7 +2180,22 @@ def run_evaluation_t8(
 
     device_str = str(cfg.get("device", "cpu"))
 
-    y_pred = _predict_torch(state, mu, sd, X_test, device_str=device_str, logger=logger)
+    y_pred = _predict_torch(state, mu, sd, X_test, device_str=device_str, logger=logger, decision_rule=decision_rule if isinstance(decision_rule, dict) else None)
+
+    # Diagnostics: prediction distribution on test
+    true_counts = {
+        "sell": int((y_test == 0).sum()),
+        "hold": int((y_test == 1).sum()),
+        "buy": int((y_test == 2).sum()),
+    }
+    pred_arr = np.asarray([int(x) for x in y_pred], dtype=int)
+    pred_counts = {
+        "sell": int((pred_arr == 0).sum()),
+        "hold": int((pred_arr == 1).sum()),
+        "buy": int((pred_arr == 2).sum()),
+    }
+    logger.info("T8 test label counts: %s", true_counts)
+    logger.info("T8 test pred  counts: %s", pred_counts)
 
     y_true_list = [int(x) for x in y_test.tolist()]
     model_acc = _accuracy(y_true_list, y_pred)
@@ -1802,24 +2209,37 @@ def run_evaluation_t8(
     hold_acc = _accuracy(y_true_list, hold_pred)
     hold_f1 = _macro_f1(y_true_list, hold_pred)
 
+    sell_pred = [0 for _ in y_pred]
+    sell_acc = _accuracy(y_true_list, sell_pred)
+    sell_f1 = _macro_f1(y_true_list, sell_pred)
+
+    buy_pred = [2 for _ in y_pred]
+    buy_acc = _accuracy(y_true_list, buy_pred)
+    buy_f1 = _macro_f1(y_true_list, buy_pred)
+
     ma_actions = _ma_crossover_actions(db_path=db_path, dates=d_test, short_w=10, long_w=50, logger=logger)
     ma_acc = _accuracy(y_true_list, ma_actions)
     ma_f1 = _macro_f1(y_true_list, ma_actions)
 
     closes = _read_close_series_for_dates(db_path=db_path, dates=d_test, logger=logger)
 
-    bench_actions = [2 for _ in d_test]
+    # Buy & Hold benchmark: buy once at the start, then hold (no repeated buys; never shorts).
+    bench_actions = [2] + [1 for _ in range(max(0, len(d_test) - 1))]
 
-    cost_rate = 0.0005
+    cost_rate = 0.0
+    cost_rate_sensitivity = 0.0005
     eq_model = _compute_equity_curve(d_test, closes, y_pred, cost_rate=cost_rate)
     eq_bench = _compute_equity_curve(d_test, closes, bench_actions, cost_rate=0.0)
+    eq_model_cost = _compute_equity_curve(d_test, closes, y_pred, cost_rate=cost_rate_sensitivity)
 
     eq_path = figs_dir / "t8_equity_curve_test.png"
-    _save_equity_plot(eq_path, eq_model["dates"], eq_model["equity"], eq_bench["equity"], title="T8 Backtest (Test 2025)")
+    _save_equity_plot(eq_path, eq_model["dates"], eq_model["equity"], eq_bench["equity"], title="T8 Backtest (Test 2025): Long-only")
 
     rows = [
         {"model": "LSTMPolicyNet", "split": "test", "accuracy": float(model_acc), "macro_f1": float(model_f1)},
         {"model": "AlwaysHold", "split": "test", "accuracy": float(hold_acc), "macro_f1": float(hold_f1)},
+        {"model": "AlwaysSell", "split": "test", "accuracy": float(sell_acc), "macro_f1": float(sell_f1)},
+        {"model": "AlwaysBuy", "split": "test", "accuracy": float(buy_acc), "macro_f1": float(buy_f1)},
         {"model": "MACrossover(10,50)", "split": "test", "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
     ]
     pd.DataFrame(rows).to_csv(out_csv, index=False)
@@ -1828,14 +2248,26 @@ def run_evaluation_t8(
         "generated_at_utc": utc_now_iso(),
         "config": {"lookback": lookback, "H": H, "theta": float(theta), "series_ids": list(series_ids)},
         "metrics": {
-            "lstm_policy": {"accuracy": float(model_acc), "macro_f1": float(model_f1), "confusion": cm},
+            "lstm_policy": {
+                "accuracy": float(model_acc),
+                "macro_f1": float(model_f1),
+                "confusion": cm,
+                "true_counts": true_counts,
+                "pred_counts": pred_counts,
+            },
             "always_hold": {"accuracy": float(hold_acc), "macro_f1": float(hold_f1)},
+            "always_sell": {"accuracy": float(sell_acc), "macro_f1": float(sell_f1)},
+            "always_buy": {"accuracy": float(buy_acc), "macro_f1": float(buy_f1)},
             "ma_crossover": {"short": 10, "long": 50, "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
         },
         "backtest": {
             "transaction_cost_rate": float(cost_rate),
             "equity_final_policy": float(eq_model["equity"][-1]) if eq_model["equity"] else None,
             "equity_final_buy_hold": float(eq_bench["equity"][-1]) if eq_bench["equity"] else None,
+            "sensitivity": {
+                "transaction_cost_rate": float(cost_rate_sensitivity),
+                "equity_final_policy": float(eq_model_cost["equity"][-1]) if eq_model_cost["equity"] else None,
+            },
             "equity_curve_plot": eq_path.as_posix(),
         },
         "artifacts": {
@@ -1847,7 +2279,9 @@ def run_evaluation_t8(
         },
         "notes": [
             "Test evaluation is written once; subsequent pipeline runs will not overwrite it unless you delete the results files.",
-            "Backtest uses close-to-close returns and applies transaction costs on position changes.",
+            "Backtest is long-only (flat/long). Actions are applied as a state machine; transaction costs apply only when the position changes (enter/exit).",
+            "Default backtest uses zero transaction cost (not specified in the assignment); a small-cost sensitivity is also reported.",
+            "Buy & Hold benchmark is implemented as a single Buy on the first day followed by Hold thereafter.",
         ],
     }
 
@@ -1873,14 +2307,36 @@ def run_feature_analysis_t7(
     - Missingness report + bar plot
     - Basic distribution histograms for key features
     - Correlation redundancy report (+ optional heatmap)
-    - Validation-only ablations using a simple nearest-centroid proxy model
+    - Validation-only ablations using a linear probe (multinomial logistic regression in PyTorch)
 
     Notes:
-    - All model/feature selection signals are computed on TRAIN/VAL only.
+    - All statistics and ablations are computed on TRAIN/VAL only.
     - This stage is designed to be lightweight and dependency-minimal.
     """
     pd = _require_pandas(logger)
     np = _require_numpy(logger)
+
+    # --- HARD-CODED (H, theta) to match the final T8 choice (manual freeze) ---
+    HARD_H = 1
+    HARD_THETA = 0.005
+
+    args_received = {
+        "lookback": int(lookback),
+        "H": int(horizon),
+        "theta": float(theta),
+        "series_ids": list(series_ids),
+    }
+
+    horizon = int(HARD_H)
+    theta = float(HARD_THETA)
+
+    used_cfg = {
+        "lookback": int(lookback),
+        "H": int(horizon),
+        "theta": float(theta),
+        "series_ids": list(series_ids),
+    }
+    logger.info("T7 using HARD-CODED config: %s (args_received=%s)", used_cfg, args_received)
 
     prices_df, external_df = _read_clean_tables_from_sqlite(db_path=db_path, logger=logger)
     feat_df, feature_cols = _build_feature_frame(
@@ -1896,7 +2352,9 @@ def run_feature_analysis_t7(
         labeled = labeled.iloc[:-horizon].copy()
 
     # Split rows by date for feature analysis (train/val only to avoid peeking)
-    labeled["split"] = labeled["date_str"].apply(lambda d: "train" if d <= "2023-12-31" else ("val" if d <= "2024-12-31" else "test"))
+    labeled["split"] = labeled["date_str"].apply(
+        lambda d: "train" if d <= "2023-12-31" else ("val" if d <= "2024-12-31" else "test")
+    )
 
     # --- Missingness (train+val only) ---
     tv = labeled[labeled["split"].isin(["train", "val"])].copy()
@@ -2000,81 +2458,118 @@ def run_feature_analysis_t7(
     else:
         corr_heat = None
 
-    # --- Validation ablations (proxy model) ---
+    # --- Validation ablations (linear probe) ---
     # Use last timestep features from sequence windows to match the eventual LSTM decision point.
     # Build sequences from labeled frame to ensure the same cleaning rules apply.
     X_all, y_all, d_all = _build_sequence_arrays(df=labeled, feature_cols=feature_cols, lookback=lookback, logger=logger)
     splits = _split_by_date(d_all)
     splits_arr = np.asarray(splits)
 
-    def _select_last_step(X):
-        return X[:, -1, :]
-
-    X_last = _select_last_step(X_all)
+    X_last = X_all[:, -1, :]
 
     train_mask = splits_arr == "train"
     val_mask = splits_arr == "val"
 
-    X_tr = X_last[train_mask]
-    y_tr = y_all[train_mask]
-    X_va = X_last[val_mask]
-    y_va = y_all[val_mask]
+    Xtr_all = X_last[train_mask]
+    ytr = y_all[train_mask]
+    Xva_all = X_last[val_mask]
+    yva = y_all[val_mask]
 
-    # Feature index lookup
-    fname_to_idx = {n: i for i, n in enumerate(feature_cols)}
+    if len(ytr) == 0 or len(yva) == 0:
+        raise RuntimeError(f"T7 ablations require non-empty train/val splits; train={len(ytr)} val={len(yva)}")
 
-    def _cols_for_series(sids: Sequence[str]) -> List[str]:
-        cols2 = []
-        for sid in sids:
-            cols2.extend([f"{sid}_level", f"{sid}_chg_1d"])
-        return cols2
+    feat_names = [str(x) for x in list(feature_cols)]
+    name_to_idx = {n: i for i, n in enumerate(feat_names)}
 
-    price_cols = [c for c in feature_cols if not any(c.startswith(f"{sid}_") for sid in series_ids)]
-    market_sids = [sid for sid in ["VIXCLS", "NASDAQCOM"] if sid in series_ids]
-    macro_sids = [sid for sid in series_ids if sid not in market_sids]
+    price_core = [name_to_idx[n] for n in [
+        "open", "high", "low", "close", "volume",
+        "log_close", "log_volume",
+        "close_ret_1d", "ret_mean_5", "ret_std_5", "ret_mean_20", "ret_std_20",
+    ] if n in name_to_idx]
 
-    ablations = {
-        "prices_only": price_cols,
-        "prices_plus_market": price_cols + _cols_for_series(market_sids),
-        "prices_plus_macro": price_cols + _cols_for_series(macro_sids),
-        "all_features": list(feature_cols),
-    }
+    ext_level = [i for i, n in enumerate(feat_names) if n.endswith("_level")]
+    ext_chg = [i for i, n in enumerate(feat_names) if n.endswith("_chg_1d")]
 
-    ablation_rows = []
-    for name, cols_sel in ablations.items():
-        idxs = [fname_to_idx[c] for c in cols_sel if c in fname_to_idx]
-        if not idxs:
+    base_idxs = list(range(len(feat_names)))
+
+    ablations: List[Tuple[str, List[int]]] = []
+    # Coarse sets
+    ablations.append(("ALL", base_idxs))
+    ablations.append(("PRICE_ONLY", price_core))
+    ablations.append(("EXTERNAL_ONLY", ext_level + ext_chg))
+    ablations.append(("NO_EXT_CHG", price_core + ext_level))
+    ablations.append(("NO_EXT_LEVEL", price_core + ext_chg))
+
+    # Drop each external series completely (both level and change)
+    for sid in list(series_ids):
+        keep = [i for i, n in enumerate(feat_names) if not (n == f"{sid}_level" or n == f"{sid}_chg_1d")]
+        ablations.append((f"DROP_{sid}", keep))
+
+    results = []
+    seed_for_t7 = 42
+    yva_list = [int(x) for x in yva.tolist()]
+
+    for name, keep_idxs in ablations:
+        if not keep_idxs:
             continue
-        Xtr = X_tr[:, idxs]
-        Xva = X_va[:, idxs]
 
+        Xtr = Xtr_all[:, keep_idxs]
+        Xva = Xva_all[:, keep_idxs]
+
+        # Standardize per ablation using train stats only
         Xtr_s, Xva_s = _standardize_train_apply(Xtr, Xva)
-        centroids, classes = _nearest_centroid_fit(Xtr_s, y_tr)
-        y_pred = _nearest_centroid_predict(Xva_s, centroids, classes)
 
-        mf1 = _macro_f1(list(y_va), y_pred)
-        ablation_rows.append((name, int(len(idxs)), float(mf1)))
+        tr_out = _train_linear_probe_torch(
+            X_train=Xtr_s,
+            y_train=ytr,
+            X_val=Xva_s,
+            y_val=yva,
+            seed=int(seed_for_t7),
+            max_epochs=300,
+            patience=40,
+            logger=logger,
+        )
+        yhat = _predict_linear_probe_torch(tr_out["state_dict"], Xva_s, logger)
+        mf1 = float(_macro_f1(yva_list, [int(x) for x in yhat]))
 
-    ablation_rows = sorted(ablation_rows, key=lambda x: x[2], reverse=True)
+        results.append({"ablation": str(name), "n_features": int(len(keep_idxs)), "val_macro_f1": float(mf1)})
+
+    results_df = pd.DataFrame(results).sort_values("val_macro_f1", ascending=False)
     ablation_csv = paths["metrics"] / "t7_ablations_val_macro_f1.csv"
-    pd.DataFrame(ablation_rows, columns=["setting", "n_features", "val_macro_f1"]).to_csv(ablation_csv, index=False)
+    results_df.to_csv(ablation_csv, index=False)
 
-    # Also create a bar plot for ablations
     abl_plot = paths["figures"] / "t7_ablations_val_macro_f1.png"
     _save_barplot(
         path=abl_plot,
-        labels=[r[0] for r in ablation_rows],
-        values=[r[2] for r in ablation_rows],
-        title="T7 Validation ablations (proxy model): macro-F1",
-        xlabel="Validation macro-F1",
-        ylabel="Ablation setting",
+        labels=results_df["ablation"].astype(str).tolist(),
+        values=results_df["val_macro_f1"].astype(float).tolist(),
+        title="T7 Feature Ablations (Validation macro-F1)",
+        xlabel="macro-F1",
+        ylabel="Ablation",
         top_k=20,
     )
+
+    t7_ablations_artifacts = {
+        "csv": ablation_csv.as_posix(),
+        "plot": abl_plot.as_posix(),
+        "note": "Linear probe (multinomial logistic regression) trained on last-timestep features; evaluated on validation macro-F1.",
+    }
 
     # Write a single summary JSON for the report
     summary = {
         "generated_at_utc": utc_now_iso(),
-        "parameters": {"lookback_L": int(lookback), "horizon_H": int(horizon), "theta": float(theta)},
+        "parameters": {
+            "lookback_L": int(lookback),
+            "horizon_H": int(horizon),
+            "theta": float(theta),
+            "series_ids": list(series_ids),
+        },
+        "t7_t8_consistency": {
+            "mode": "hardcoded_to_final_t8_choice",
+            "hardcoded": {"H": int(HARD_H), "theta": float(HARD_THETA)},
+            "args_received": args_received,
+            "used": used_cfg,
+        },
         "missingness": {
             "csv": miss_csv.as_posix(),
             "plot": miss_plot.as_posix(),
@@ -2087,15 +2582,12 @@ def run_feature_analysis_t7(
             "heatmap": corr_heat.as_posix() if corr_heat is not None else None,
             "n_pairs_abs_ge_0p95": int(len(pairs)),
         },
-        "ablations": {
-            "csv": ablation_csv.as_posix(),
-            "plot": abl_plot.as_posix(),
-            "rows": ablation_rows,
-            "note": "Proxy nearest-centroid classifier on last-step features (train->val) to estimate feature-set impact.",
-        },
+        "ablations": t7_ablations_artifacts,
         "notes": [
             "All statistics and ablations are computed on train/val only; test is not used for selection.",
             "External series are already aligned to SPY trading days and forward-filled (no backfill).",
+            "Ablations are computed using a trained linear probe on last-timestep features (train->val).",
+            "For report consistency, (H,theta) are manually frozen to match the final T8 configuration.",
         ],
     }
 
@@ -2111,7 +2603,7 @@ def run_feature_analysis_t7(
         "missingness_csv": miss_csv.as_posix(),
         "outliers_csv": out_csv.as_posix(),
         "corr_pairs_csv": corr_pairs_csv.as_posix(),
-        "ablations_csv": ablation_csv.as_posix(),
+        "ablations": t7_ablations_artifacts,
     }
 
 
