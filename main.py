@@ -15,37 +15,58 @@ import io
 import urllib.error
 import urllib.request
 import sqlite3
-from dataclasses import dataclass
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# === Pipeline configuration constants (kept stable for reproducibility) ===
+ARTIFACTS_DIR_NAME = "artifacts"
+DEFAULT_SEED = 42
+DEFAULT_LOG_LEVEL = "INFO"
 
-@dataclass(frozen=True)
-class RunConfig:
-    """Configuration for a single pipeline run."""
-    artifacts_dir: Path
-    seed: int
-    log_level: str
+DATA_START_DATE = "2020-01-01"
+DATA_END_DATE = "2025-12-31"
+SPY_SYMBOL = "spy.us"
 
+FRED_SERIES_IDS = [
+    "VIXCLS",
+    "NASDAQCOM",
+    "DGS10",
+    "DFF",
+    "CPIAUCSL",
+    "UNRATE",
+    "ICSA",
+]
 
-@dataclass(frozen=True)
-class PriceRow:
-    """A single daily OHLCV row for SPY (validated)."""
-    date: str  # YYYY-MM-DD
-    open: float
-    high: float
-    low: float
-    close: float
-    volume: float
+LOOKBACK_DAYS = 60
+LABEL_HORIZON_DAYS = 5
+RETURN_THRESHOLD = 0.005
 
+TIME_SPLIT_TRAIN_END = "2023-12-31"
+TIME_SPLIT_VAL_END = "2024-12-31"
+TIME_SPLIT_TEST_START = "2025-01-01"
 
-@dataclass(frozen=True)
-class ExternalRow:
-    """A single external observation in long format (validated)."""
-    date: str  # YYYY-MM-DD
-    series_id: str
-    value: float
+RET_WINDOW_SHORT = 5
+RET_WINDOW_LONG = 20
+
+T7_FIXED_HORIZON = 1
+T7_FIXED_THRESHOLD = 0.005
+
+T7_PROBE_SEED = 42
+T7_PROBE_MAX_EPOCHS = 300
+T7_PROBE_PATIENCE = 40
+T7_HIST_SERIES_IDS = ["VIXCLS", "DGS10", "UNRATE", "CPIAUCSL", "ICSA"]
+
+T8_GRID_HORIZONS = [1, 5, 10]
+T8_GRID_THETAS = [0.0025, 0.005]
+T8_TIME_BUDGET_MINUTES = 15
+T8_SEEDS = [42, 43, 44]
+
+MA_SHORT_WINDOW = 10
+MA_LONG_WINDOW = 50
+
+BACKTEST_COST_RATE = 0.0
+BACKTEST_COST_RATE_SENSITIVITY = 0.0005
 
 
 def utc_now_iso() -> str:
@@ -72,7 +93,7 @@ def setup_logging(logs_dir: Path, level: str) -> logging.Logger:
     """Configure logging to both console and a file under artifacts/logs/."""
     logger = logging.getLogger("pipeline")
     logger.setLevel(getattr(logging, level.upper(), logging.INFO))
-    logger.propagate = False    # prevent duplicate logs if re-run in same process
+    logger.propagate = False  # prevent duplicate logs if re-run in same process
 
     # Clear handlers if re-invoked (e.g., tests / interactive runs)
     while logger.handlers:
@@ -103,7 +124,7 @@ def set_global_seeds(seed: int, logger: Optional[logging.Logger] = None) -> None
     random.seed(seed)
     if logger:
         logger.info("Set PYTHONHASHSEED and random.seed(%d)", seed)
-    
+
     try:
         import numpy as np  # type: ignore
         np.random.seed(seed)
@@ -114,7 +135,7 @@ def set_global_seeds(seed: int, logger: Optional[logging.Logger] = None) -> None
             logger.info("NumPy not available; skipping numpy seeding")
 
     try:
-        import torch    # type: ignore
+        import torch  # type: ignore
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
         # If torch supports it, prefer deterministic algorithms
@@ -151,8 +172,6 @@ def _require_pandas(logger: logging.Logger):
             "pandas is required for data acquisition. Ensure it is installed in environment.yml."
         )
         raise RuntimeError("Missing dependency: pandas") from exc
-
-
 
 def _require_numpy(logger: logging.Logger):
     """Import numpy lazily and raise a helpful error if unavailable."""
@@ -709,10 +728,18 @@ def _build_feature_frame(
     df["close_ret_1d"] = df["close"].pct_change()
 
     # Rolling statistics (past-looking)
-    df["ret_mean_5"] = df["close_ret_1d"].rolling(window=5, min_periods=5).mean()
-    df["ret_std_5"] = df["close_ret_1d"].rolling(window=5, min_periods=5).std()
-    df["ret_mean_20"] = df["close_ret_1d"].rolling(window=20, min_periods=20).mean()
-    df["ret_std_20"] = df["close_ret_1d"].rolling(window=20, min_periods=20).std()
+    df[f"ret_mean_{RET_WINDOW_SHORT}"] = df["close_ret_1d"].rolling(
+        window=RET_WINDOW_SHORT, min_periods=RET_WINDOW_SHORT
+    ).mean()
+    df[f"ret_std_{RET_WINDOW_SHORT}"] = df["close_ret_1d"].rolling(
+        window=RET_WINDOW_SHORT, min_periods=RET_WINDOW_SHORT
+    ).std()
+    df[f"ret_mean_{RET_WINDOW_LONG}"] = df["close_ret_1d"].rolling(
+        window=RET_WINDOW_LONG, min_periods=RET_WINDOW_LONG
+    ).mean()
+    df[f"ret_std_{RET_WINDOW_LONG}"] = df["close_ret_1d"].rolling(
+        window=RET_WINDOW_LONG, min_periods=RET_WINDOW_LONG
+    ).std()
 
     # External features: level + daily change (when meaningful)
     for sid in series_ids:
@@ -733,10 +760,10 @@ def _build_feature_frame(
         "log_close",
         "log_volume",
         "close_ret_1d",
-        "ret_mean_5",
-        "ret_std_5",
-        "ret_mean_20",
-        "ret_std_20",
+        f"ret_mean_{RET_WINDOW_SHORT}",
+        f"ret_std_{RET_WINDOW_SHORT}",
+        f"ret_mean_{RET_WINDOW_LONG}",
+        f"ret_std_{RET_WINDOW_LONG}",
     ]
     for sid in series_ids:
         feature_cols.extend([f"{sid}_level", f"{sid}_chg_1d"])
@@ -829,15 +856,15 @@ def _split_by_date(dates: Sequence[str]):
     """Assign split labels based on end-of-window date.
 
     Policy (fixed for this coursework run):
-    - Train: <= 2023-12-31
-    - Val:   2024-01-01 .. 2024-12-31
-    - Test:  >= 2025-01-01
+    - Train: <= TIME_SPLIT_TRAIN_END
+    - Val:   (TIME_SPLIT_TRAIN_END+1) .. TIME_SPLIT_VAL_END
+    - Test:  >= TIME_SPLIT_TEST_START
     """
     out = []
     for ds in dates:
-        if ds <= "2023-12-31":
+        if ds <= TIME_SPLIT_TRAIN_END:
             out.append("train")
-        elif ds <= "2024-12-31":
+        elif ds <= TIME_SPLIT_VAL_END:
             out.append("val")
         else:
             out.append("test")
@@ -952,9 +979,9 @@ def build_dataset_t5(
             "theta": float(theta),
             "label_mapping": {"0": "Sell", "1": "Hold", "2": "Buy"},
             "split_policy": {
-                "train_end": "2023-12-31",
-                "val_end": "2024-12-31",
-                "test_start": "2025-01-01",
+                "train_end": TIME_SPLIT_TRAIN_END,
+                "val_end": TIME_SPLIT_VAL_END,
+                "test_start": TIME_SPLIT_TEST_START,
             },
         },
         "shapes": {
@@ -1023,33 +1050,6 @@ def _macro_f1(y_true, y_pred) -> float:
         f1 = (2 * prec * rec) / (prec + rec) if (prec + rec) > 0 else 0.0
         f1s.append(f1)
     return float(sum(f1s) / len(f1s))
-
-
-# def _nearest_centroid_fit(X, y):
-#     """Fit a simple nearest-centroid classifier. Returns (centroids, classes)."""
-#     np = __import__("numpy")
-#     classes = np.unique(y)
-#     centroids = {}
-#     for c in classes:
-#         centroids[int(c)] = X[y == c].mean(axis=0)
-#     return centroids, classes
-
-
-# def _nearest_centroid_predict(X, centroids, classes):
-#     """Predict using nearest centroid (euclidean distance)."""
-#     np = __import__("numpy")
-#     preds = []
-#     for row in X:
-#         best_c = None
-#         best_d = None
-#         for c in classes:
-#             c_int = int(c)
-#             d = float(np.sum((row - centroids[c_int]) ** 2))
-#             if best_d is None or d < best_d:
-#                 best_d = d
-#                 best_c = c_int
-#         preds.append(int(best_c) if best_c is not None else 1)
-#     return preds
 
 
 def _standardize_train_apply(X_train, X_other):
@@ -1326,7 +1326,7 @@ def _policy_actions_from_logits(logits):
     return logits.argmax(dim=-1)
 
 
-# New: Decision rule helper for calibrated long-only actions
+# Decision rule helper for calibrated long-only actions
 def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float]] = None):
     """Map class probabilities -> actions {0,1,2} using a long-only decision rule.
 
@@ -1342,6 +1342,11 @@ def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float
     If Sell condition fails, the rule defaults to choosing between Hold/Buy.
     """
     import torch
+    default_sell_prob_threshold = 0.55
+    default_sell_margin = 0.05
+    default_buy_prob_threshold = 0.0
+    default_buy_margin = 0.0
+
     if decision_rule is None:
         return probs.argmax(dim=-1)
 
@@ -1350,10 +1355,10 @@ def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float
         return probs.argmax(dim=-1)
 
     # Defaults favor fewer sells.
-    sell_thr = float(decision_rule.get("sell_prob_threshold", 0.55))
-    sell_margin = float(decision_rule.get("sell_margin", 0.05))
-    buy_thr = float(decision_rule.get("buy_prob_threshold", 0.0))
-    buy_margin = float(decision_rule.get("buy_margin", 0.0))
+    sell_thr = float(decision_rule.get("sell_prob_threshold", default_sell_prob_threshold))
+    sell_margin = float(decision_rule.get("sell_margin", default_sell_margin))
+    buy_thr = float(decision_rule.get("buy_prob_threshold", default_buy_prob_threshold))
+    buy_margin = float(decision_rule.get("buy_margin", default_buy_margin))
 
     p_sell = probs[:, 0]
     p_hold = probs[:, 1]
@@ -1362,7 +1367,7 @@ def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float
     sell_ok = (p_sell >= sell_thr) & ((p_sell - torch.maximum(p_hold, p_buy)) >= sell_margin)
     buy_ok = (p_buy >= buy_thr) & ((p_buy - p_hold) >= buy_margin)
 
-    # If sell is not triggered, choose between Hold and Buy (long-only).
+    # If sell is not triggered, choose between Hold and Buy.
     actions = torch.where(
         sell_ok,
         torch.zeros_like(p_sell, dtype=torch.long),
@@ -1541,6 +1546,10 @@ def _train_one_seed_torch(
     torch = _require_torch(logger)
     np = _require_numpy(logger)
 
+    train_batch_size = 64
+    max_epochs = 50
+    imbalance_ratio_threshold = 2.0
+
     set_global_seeds(seed, logger)
 
     device = torch.device(device_str)
@@ -1552,9 +1561,7 @@ def _train_one_seed_torch(
     Xva_t = torch.tensor(Xva_s, dtype=torch.float32)
     yva_t = torch.tensor(y_val.astype(int), dtype=torch.long)
 
-    # --- Class-imbalance handling (train only) ---
-    # Compute inverse-frequency class weights from the TRAIN split and use them in CE loss.
-    # This is a standard, defensible fix for collapsing to a dominant class.
+    # --- Class-imbalance handling ---
     counts_tr = np.bincount(y_train.astype(int), minlength=3)
     counts_va = np.bincount(y_val.astype(int), minlength=3)
     logger.info("T8 class counts (train): sell=%d hold=%d buy=%d", int(counts_tr[0]), int(counts_tr[1]), int(counts_tr[2]))
@@ -1567,18 +1574,16 @@ def _train_one_seed_torch(
     class_w_t = torch.tensor(w, dtype=torch.float32).to(device)
     logger.info("T8 class weights (train, normalized inv-freq): %s", [float(x) for x in w.tolist()])
 
-    # Optionally use a weighted sampler to roughly balance minibatches.
-    # Keep this deterministic via a seeded generator.
+    # Roughly balance minibatches
     imbalance_ratio = float(safe.max() / max(1.0, safe.min()))
 
-    batch_size = 64
     train_ds = _SeqDataset(Xtr_t, ytr_t)
     val_ds = _SeqDataset(Xva_t, yva_t)
 
     gen = torch.Generator()
     gen.manual_seed(int(seed))
 
-    if imbalance_ratio >= 2.0:
+    if imbalance_ratio >= imbalance_ratio_threshold:
         inv_freq = 1.0 / safe
         sample_w = inv_freq[y_train.astype(int)]
         sample_w_t = torch.tensor(sample_w, dtype=torch.float32)
@@ -1588,13 +1593,17 @@ def _train_one_seed_torch(
             replacement=True,
             generator=gen,
         )
-        train_loader = torch.utils.data.DataLoader(train_ds, batch_size=batch_size, sampler=sampler, shuffle=False)
+        train_loader = torch.utils.data.DataLoader(
+            train_ds, batch_size=train_batch_size, sampler=sampler, shuffle=False
+        )
         logger.info("Using WeightedRandomSampler (imbalance_ratio=%.2f)", imbalance_ratio)
     else:
-        train_loader = torch.utils.data.DataLoader(train_ds, batch_size=batch_size, shuffle=True, generator=gen)
+        train_loader = torch.utils.data.DataLoader(
+            train_ds, batch_size=train_batch_size, shuffle=True, generator=gen
+        )
         logger.info("Using shuffled DataLoader (imbalance_ratio=%.2f)", imbalance_ratio)
 
-    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=train_batch_size, shuffle=False)
 
     class LSTMPolicyNet(torch.nn.Module):
         """Linear(128) -> LSTM(128) -> LSTM(128) -> Linear(128) + policy head."""
@@ -1621,7 +1630,6 @@ def _train_one_seed_torch(
     try:
         crit = torch.nn.CrossEntropyLoss(weight=class_w_t, label_smoothing=0.0)
     except TypeError:
-        # Older torch versions may not support label_smoothing.
         crit = torch.nn.CrossEntropyLoss(weight=class_w_t)
 
     t_start = time.time()
@@ -1629,7 +1637,6 @@ def _train_one_seed_torch(
     best_val_f1 = -1.0
     best_state = None
 
-    max_epochs = 50
     for epoch in range(1, max_epochs + 1):
         if (time.time() - t_start) > time_budget_s:
             logger.warning("Time budget hit during training; stopping at epoch %d", epoch)
@@ -1751,7 +1758,7 @@ def _predict_torch(
     return [int(a) for a in acts]
 
 
-# Calibrate sell-gating rule on validation set (for checkpoint config)
+# Calibrate sell-gating rule on validation set
 def _calibrate_sell_gate_on_val(
     state_dict,
     mu,
@@ -1802,8 +1809,8 @@ def _calibrate_sell_gate_on_val(
         probs = torch.softmax(logits, dim=-1).detach().cpu()
 
     # Grid: start near argmax behavior but allow stricter sells.
-    thr_grid = [0.33, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
-    margin_grid = [0.00, 0.02, 0.05, 0.08, 0.10, 0.15, 0.20]
+    sell_prob_thresholds = [0.33, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
+    sell_margins = [0.00, 0.02, 0.05, 0.08, 0.10, 0.15, 0.20]
 
     best = {
         "type": "sell_gate",
@@ -1823,8 +1830,8 @@ def _calibrate_sell_gate_on_val(
     best["val_false_sells"] = int(sum(1 for yt, yp in zip(y_true, base_pred) if yp == 0 and yt != 0))
     best["val_pred_sell"] = int(sum(1 for yp in base_pred if yp == 0))
 
-    for thr in thr_grid:
-        for mar in margin_grid:
+    for thr in sell_prob_thresholds:
+        for mar in sell_margins:
             rule = {
                 "type": "sell_gate",
                 "sell_prob_threshold": float(thr),
@@ -1898,6 +1905,13 @@ def run_training_t8(
     pd = _require_pandas(logger)
 
     device_str = "cuda" if torch.cuda.is_available() else "cpu"
+    max_grid_candidates = 6
+    grid_budget_fraction = 0.6
+    per_cfg_budget_min_s = 60.0
+    per_cfg_budget_max_s = 240.0
+    per_cfg_budget_fraction = 0.2
+    per_seed_budget_min_s = 120.0
+    per_seed_budget_max_s = 420.0
 
     models_dir = paths["models"]
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -1920,18 +1934,18 @@ def run_training_t8(
     total_budget_s = float(time_budget_minutes) * 60.0
 
     candidates = []
-    for H in grid_horizons:
-        for th in grid_thetas:
-            candidates.append((int(H), float(th)))
-    candidates = candidates[: max(1, min(6, len(candidates)))]
+    for horizon in grid_horizons:
+        for theta in grid_thetas:
+            candidates.append((int(horizon), float(theta)))
+    candidates = candidates[: max(1, min(max_grid_candidates, len(candidates)))]
 
     best = {"H": None, "theta": None, "val_macro_f1": -1.0, "npz_path": None, "summary_path": None}
     grid_rows = []
 
-    grid_seed = int(seeds[0]) if seeds else 42
+    grid_seed = int(seeds[0]) if seeds else DEFAULT_SEED
 
-    for (H, th) in candidates:
-        if (time.time() - t_stage_start) > (0.6 * total_budget_s):
+    for (horizon, theta) in candidates:
+        if (time.time() - t_stage_start) > (grid_budget_fraction * total_budget_s):
             logger.warning("Stopping grid search early due to time budget")
             break
 
@@ -1941,13 +1955,13 @@ def run_training_t8(
             db_path=db_path,
             series_ids=series_ids,
             lookback=lookback,
-            horizon=int(H),
-            theta=float(th),
+            horizon=int(horizon),
+            theta=float(theta),
         )
         loaded = _load_seq_npz(ds["npz_path"], logger)
 
         remaining = total_budget_s - (time.time() - t_stage_start)
-        per_cfg_budget = max(60.0, min(240.0, remaining * 0.2))
+        per_cfg_budget = max(per_cfg_budget_min_s, min(per_cfg_budget_max_s, remaining * per_cfg_budget_fraction))
 
         tr = _train_one_seed_torch(
             X_train=loaded["X_train"],
@@ -1961,13 +1975,32 @@ def run_training_t8(
         )
 
         val_f1 = float(tr["best_val_macro_f1"])
-        grid_rows.append({"H": int(H), "theta": float(th), "val_macro_f1": float(val_f1), "npz_path": ds["npz_path"]})
+        grid_rows.append(
+            {
+                "H": int(horizon),
+                "theta": float(theta),
+                "val_macro_f1": float(val_f1),
+                "npz_path": ds["npz_path"],
+            }
+        )
 
         if val_f1 > float(best["val_macro_f1"]):
-            best = {"H": int(H), "theta": float(th), "val_macro_f1": float(val_f1), "npz_path": ds["npz_path"], "summary_path": ds["summary_path"]}
+            best = {
+                "H": int(horizon),
+                "theta": float(theta),
+                "val_macro_f1": float(val_f1),
+                "npz_path": ds["npz_path"],
+                "summary_path": ds["summary_path"],
+            }
 
     if best["H"] is None:
-        best = {"H": 5, "theta": 0.005, "val_macro_f1": -1.0, "npz_path": None, "summary_path": None}
+        best = {
+            "H": LABEL_HORIZON_DAYS,
+            "theta": RETURN_THRESHOLD,
+            "val_macro_f1": -1.0,
+            "npz_path": None,
+            "summary_path": None,
+        }
 
     if best["npz_path"] is None:
         ds_best = build_dataset_t5(
@@ -1994,7 +2027,7 @@ def run_training_t8(
     best_overall = {"seed": None, "val_macro_f1": -1.0, "state_dict": None, "mu": None, "sd": None, "history": None}
 
     remaining_total = total_budget_s - (time.time() - t_stage_start)
-    per_seed_budget = max(120.0, min(420.0, remaining_total / max(1, len(seeds))))
+    per_seed_budget = max(per_seed_budget_min_s, min(per_seed_budget_max_s, remaining_total / max(1, len(seeds))))
 
     for s in seeds:
         if (time.time() - t_stage_start) > total_budget_s:
@@ -2141,13 +2174,9 @@ def run_evaluation_t8(
     if not Path(checkpoint_path).exists():
         raise RuntimeError(f"Checkpoint not found: {checkpoint_path}")
 
-    # PyTorch 2.6 changed torch.load default weights_only=True, which blocks loading
-    # non-tensor objects (e.g., numpy arrays) in our checkpoint. This checkpoint is
-    # created locally by this pipeline, so it is trusted.
     try:
         obj = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     except TypeError:
-        # Older torch versions may not support weights_only.
         obj = torch.load(checkpoint_path, map_location="cpu")
     cfg = obj.get("config", {})
     decision_rule = cfg.get("decision_rule", {"type": "argmax"})
@@ -2159,9 +2188,9 @@ def run_evaluation_t8(
         raise RuntimeError("Checkpoint missing required fields (state_dict/mu/sd)")
 
     series_ids = cfg.get("series_ids", [])
-    lookback = int(cfg.get("lookback", 60))
-    H = int(cfg.get("H", 5))
-    theta = float(cfg.get("theta", 0.005))
+    lookback = int(cfg.get("lookback", LOOKBACK_DAYS))
+    horizon = int(cfg.get("H", LABEL_HORIZON_DAYS))
+    theta = float(cfg.get("theta", RETURN_THRESHOLD))
 
     ds = build_dataset_t5(
         paths=paths,
@@ -2169,7 +2198,7 @@ def run_evaluation_t8(
         db_path=db_path,
         series_ids=series_ids,
         lookback=lookback,
-        horizon=H,
+        horizon=horizon,
         theta=theta,
     )
     loaded = _load_seq_npz(ds["npz_path"], logger)
@@ -2217,17 +2246,23 @@ def run_evaluation_t8(
     buy_acc = _accuracy(y_true_list, buy_pred)
     buy_f1 = _macro_f1(y_true_list, buy_pred)
 
-    ma_actions = _ma_crossover_actions(db_path=db_path, dates=d_test, short_w=10, long_w=50, logger=logger)
+    ma_actions = _ma_crossover_actions(
+        db_path=db_path,
+        dates=d_test,
+        short_w=MA_SHORT_WINDOW,
+        long_w=MA_LONG_WINDOW,
+        logger=logger,
+    )
     ma_acc = _accuracy(y_true_list, ma_actions)
     ma_f1 = _macro_f1(y_true_list, ma_actions)
 
     closes = _read_close_series_for_dates(db_path=db_path, dates=d_test, logger=logger)
 
-    # Buy & Hold benchmark: buy once at the start, then hold (no repeated buys; never shorts).
+    # Buy & Hold benchmark: buy once at the start, then hold (no repeated buys).
     bench_actions = [2] + [1 for _ in range(max(0, len(d_test) - 1))]
 
-    cost_rate = 0.0
-    cost_rate_sensitivity = 0.0005
+    cost_rate = BACKTEST_COST_RATE
+    cost_rate_sensitivity = BACKTEST_COST_RATE_SENSITIVITY
     eq_model = _compute_equity_curve(d_test, closes, y_pred, cost_rate=cost_rate)
     eq_bench = _compute_equity_curve(d_test, closes, bench_actions, cost_rate=0.0)
     eq_model_cost = _compute_equity_curve(d_test, closes, y_pred, cost_rate=cost_rate_sensitivity)
@@ -2240,13 +2275,13 @@ def run_evaluation_t8(
         {"model": "AlwaysHold", "split": "test", "accuracy": float(hold_acc), "macro_f1": float(hold_f1)},
         {"model": "AlwaysSell", "split": "test", "accuracy": float(sell_acc), "macro_f1": float(sell_f1)},
         {"model": "AlwaysBuy", "split": "test", "accuracy": float(buy_acc), "macro_f1": float(buy_f1)},
-        {"model": "MACrossover(10,50)", "split": "test", "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
+        {"model": f"MACrossover({MA_SHORT_WINDOW},{MA_LONG_WINDOW})", "split": "test", "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
     ]
     pd.DataFrame(rows).to_csv(out_csv, index=False)
 
     out = {
         "generated_at_utc": utc_now_iso(),
-        "config": {"lookback": lookback, "H": H, "theta": float(theta), "series_ids": list(series_ids)},
+        "config": {"lookback": lookback, "H": horizon, "theta": float(theta), "series_ids": list(series_ids)},
         "metrics": {
             "lstm_policy": {
                 "accuracy": float(model_acc),
@@ -2258,7 +2293,7 @@ def run_evaluation_t8(
             "always_hold": {"accuracy": float(hold_acc), "macro_f1": float(hold_f1)},
             "always_sell": {"accuracy": float(sell_acc), "macro_f1": float(sell_f1)},
             "always_buy": {"accuracy": float(buy_acc), "macro_f1": float(buy_f1)},
-            "ma_crossover": {"short": 10, "long": 50, "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
+            "ma_crossover": {"short": MA_SHORT_WINDOW, "long": MA_LONG_WINDOW, "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
         },
         "backtest": {
             "transaction_cost_rate": float(cost_rate),
@@ -2316,10 +2351,6 @@ def run_feature_analysis_t7(
     pd = _require_pandas(logger)
     np = _require_numpy(logger)
 
-    # --- HARD-CODED (H, theta) to match the final T8 choice (manual freeze) ---
-    HARD_H = 1
-    HARD_THETA = 0.005
-
     args_received = {
         "lookback": int(lookback),
         "H": int(horizon),
@@ -2327,8 +2358,9 @@ def run_feature_analysis_t7(
         "series_ids": list(series_ids),
     }
 
-    horizon = int(HARD_H)
-    theta = float(HARD_THETA)
+    # Freeze (H, theta) for report consistency with the final T8 configuration.
+    horizon = int(T7_FIXED_HORIZON)
+    theta = float(T7_FIXED_THRESHOLD)
 
     used_cfg = {
         "lookback": int(lookback),
@@ -2336,7 +2368,7 @@ def run_feature_analysis_t7(
         "theta": float(theta),
         "series_ids": list(series_ids),
     }
-    logger.info("T7 using HARD-CODED config: %s (args_received=%s)", used_cfg, args_received)
+    logger.info("T7 using fixed config: %s (args_received=%s)", used_cfg, args_received)
 
     prices_df, external_df = _read_clean_tables_from_sqlite(db_path=db_path, logger=logger)
     feat_df, feature_cols = _build_feature_frame(
@@ -2353,7 +2385,7 @@ def run_feature_analysis_t7(
 
     # Split rows by date for feature analysis (train/val only to avoid peeking)
     labeled["split"] = labeled["date_str"].apply(
-        lambda d: "train" if d <= "2023-12-31" else ("val" if d <= "2024-12-31" else "test")
+        lambda d: "train" if d <= TIME_SPLIT_TRAIN_END else ("val" if d <= TIME_SPLIT_VAL_END else "test")
     )
 
     # --- Missingness (train+val only) ---
@@ -2379,10 +2411,10 @@ def run_feature_analysis_t7(
     hist_paths: List[str] = []
     key_hists = [
         ("close_ret_1d", "Daily close return"),
-        ("ret_std_20", "20d return volatility"),
+        (f"ret_std_{RET_WINDOW_LONG}", f"{RET_WINDOW_LONG}d return volatility"),
     ]
     # Add a couple of externals if present
-    for sid in ["VIXCLS", "DGS10", "UNRATE", "CPIAUCSL", "ICSA"]:
+    for sid in T7_HIST_SERIES_IDS:
         col = f"{sid}_level"
         if col in tv.columns:
             key_hists.append((col, f"{sid} level"))
@@ -2440,10 +2472,10 @@ def run_feature_analysis_t7(
         "log_close",
         "log_volume",
         "close_ret_1d",
-        "ret_mean_5",
-        "ret_std_5",
-        "ret_mean_20",
-        "ret_std_20",
+        f"ret_mean_{RET_WINDOW_SHORT}",
+        f"ret_std_{RET_WINDOW_SHORT}",
+        f"ret_mean_{RET_WINDOW_LONG}",
+        f"ret_std_{RET_WINDOW_LONG}",
     ]
     for sid in series_ids:
         lev = f"{sid}_level"
@@ -2481,11 +2513,24 @@ def run_feature_analysis_t7(
     feat_names = [str(x) for x in list(feature_cols)]
     name_to_idx = {n: i for i, n in enumerate(feat_names)}
 
-    price_core = [name_to_idx[n] for n in [
-        "open", "high", "low", "close", "volume",
-        "log_close", "log_volume",
-        "close_ret_1d", "ret_mean_5", "ret_std_5", "ret_mean_20", "ret_std_20",
-    ] if n in name_to_idx]
+    price_core = [
+        name_to_idx[n]
+        for n in [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "log_close",
+            "log_volume",
+            "close_ret_1d",
+            f"ret_mean_{RET_WINDOW_SHORT}",
+            f"ret_std_{RET_WINDOW_SHORT}",
+            f"ret_mean_{RET_WINDOW_LONG}",
+            f"ret_std_{RET_WINDOW_LONG}",
+        ]
+        if n in name_to_idx
+    ]
 
     ext_level = [i for i, n in enumerate(feat_names) if n.endswith("_level")]
     ext_chg = [i for i, n in enumerate(feat_names) if n.endswith("_chg_1d")]
@@ -2506,7 +2551,7 @@ def run_feature_analysis_t7(
         ablations.append((f"DROP_{sid}", keep))
 
     results = []
-    seed_for_t7 = 42
+    seed_for_t7 = T7_PROBE_SEED
     yva_list = [int(x) for x in yva.tolist()]
 
     for name, keep_idxs in ablations:
@@ -2525,8 +2570,8 @@ def run_feature_analysis_t7(
             X_val=Xva_s,
             y_val=yva,
             seed=int(seed_for_t7),
-            max_epochs=300,
-            patience=40,
+            max_epochs=T7_PROBE_MAX_EPOCHS,
+            patience=T7_PROBE_PATIENCE,
             logger=logger,
         )
         yhat = _predict_linear_probe_torch(tr_out["state_dict"], Xva_s, logger)
@@ -2566,7 +2611,7 @@ def run_feature_analysis_t7(
         },
         "t7_t8_consistency": {
             "mode": "hardcoded_to_final_t8_choice",
-            "hardcoded": {"H": int(HARD_H), "theta": float(HARD_THETA)},
+            "hardcoded": {"H": int(T7_FIXED_HORIZON), "theta": float(T7_FIXED_THRESHOLD)},
             "args_received": args_received,
             "used": used_cfg,
         },
@@ -2867,29 +2912,17 @@ def collect_data(
     }
 
 
-def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> None:
-    """Run the end-to-end pipeline.
-
-    Note: Later steps are still stubs, but data acquisition (T3) is implemented.
-    Step 5 runs T7 feature analysis and writes figures/metrics.
-    """
+def run_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> None:
+    """Run the end-to-end pipeline from acquisition through evaluation."""
     # 1) Collect data (T3: discovery + acquisition)
     t0 = log_stage(logger, "collect_data")
     acquisition = collect_data(
         paths=paths,
         logger=logger,
-        start_date="2020-01-01",
-        end_date="2025-12-31",
-        spy_symbol="spy.us",
-        fred_series_ids=[
-            "VIXCLS",
-            "NASDAQCOM",
-            "DGS10",
-            "DFF",
-            "CPIAUCSL",
-            "UNRATE",
-            "ICSA",
-        ],
+        start_date=DATA_START_DATE,
+        end_date=DATA_END_DATE,
+        spy_symbol=SPY_SYMBOL,
+        fred_series_ids=list(FRED_SERIES_IDS),
     )
     logger.info(
         "Acquired datasets: SPY rows=%d; external rows=%d; wrote manifest=%s",
@@ -2906,15 +2939,7 @@ def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> 
         logger=logger,
         spy_raw_csv=str(acquisition["spy_raw_csv"]),
         external_raw_csv=str(acquisition["external_long_raw_csv"]),
-        series_ids=[
-            "VIXCLS",
-            "NASDAQCOM",
-            "DGS10",
-            "DFF",
-            "CPIAUCSL",
-            "UNRATE",
-            "ICSA",
-        ],
+        series_ids=list(FRED_SERIES_IDS),
         provenance_path=str(acquisition["provenance_path"]),
     )
     logger.info(
@@ -2937,18 +2962,10 @@ def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> 
         paths=paths,
         logger=logger,
         db_path=str(result["db_path"]),
-        series_ids=[
-            "VIXCLS",
-            "NASDAQCOM",
-            "DGS10",
-            "DFF",
-            "CPIAUCSL",
-            "UNRATE",
-            "ICSA",
-        ],
-        lookback=60,
-        horizon=5,
-        theta=0.005,
+        series_ids=list(FRED_SERIES_IDS),
+        lookback=LOOKBACK_DAYS,
+        horizon=LABEL_HORIZON_DAYS,
+        theta=RETURN_THRESHOLD,
     )
     logger.info(
         "Dataset ready: npz=%s; summary=%s; N=%d (train=%d val=%d test=%d) L=%d F=%d",
@@ -2969,18 +2986,10 @@ def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> 
         paths=paths,
         logger=logger,
         db_path=str(result["db_path"]),
-        series_ids=[
-            "VIXCLS",
-            "NASDAQCOM",
-            "DGS10",
-            "DFF",
-            "CPIAUCSL",
-            "UNRATE",
-            "ICSA",
-        ],
-        lookback=60,
-        horizon=5,
-        theta=0.005,
+        series_ids=list(FRED_SERIES_IDS),
+        lookback=LOOKBACK_DAYS,
+        horizon=LABEL_HORIZON_DAYS,
+        theta=RETURN_THRESHOLD,
     )
     logger.info("T7 feature analysis summary: %s", t7_result["summary_json"])
     end_stage(logger, "analyse_data_and_save_plots", t0)
@@ -2991,20 +3000,12 @@ def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> 
         paths=paths,
         logger=logger,
         db_path=str(result["db_path"]),
-        series_ids=[
-            "VIXCLS",
-            "NASDAQCOM",
-            "DGS10",
-            "DFF",
-            "CPIAUCSL",
-            "UNRATE",
-            "ICSA",
-        ],
-        lookback=60,
-        grid_horizons=[1, 5, 10],
-        grid_thetas=[0.0025, 0.005],
-        time_budget_minutes=15,
-        seeds=[42, 43, 44],
+        series_ids=list(FRED_SERIES_IDS),
+        lookback=LOOKBACK_DAYS,
+        grid_horizons=T8_GRID_HORIZONS,
+        grid_thetas=T8_GRID_THETAS,
+        time_budget_minutes=T8_TIME_BUDGET_MINUTES,
+        seeds=T8_SEEDS,
     )
     logger.info(
         "T8 training done: config=%s checkpoint=%s history=%s device=%s skipped=%s",
@@ -3054,9 +3055,9 @@ def stub_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> 
 
 def main() -> int:
     """Entrypoint of program."""
-    seed = 42
-    log_level = "INFO"
-    artifacts_dir_name = "artifacts"
+    seed = DEFAULT_SEED
+    log_level = DEFAULT_LOG_LEVEL
+    artifacts_dir_name = ARTIFACTS_DIR_NAME
 
     # Ensure artifacts live relative to repo root
     repo_root = Path(__file__).resolve().parent
@@ -3074,7 +3075,7 @@ def main() -> int:
     logger.info("Pipeline started (UTC): %s", utc_now_iso())
 
     try:
-        stub_pipeline(seed, paths, logger)
+        run_pipeline(seed, paths, logger)
     except Exception:
         logger.exception("Pipeline crashed unexpectedly.")
         return 1
