@@ -9,12 +9,11 @@ from src.utils import ensure_artifacts_layout, set_global_seeds, setup_logging, 
 
 
 def main() -> int:
-    """Entrypoint of program."""
+    """Run the end-to-end pipeline with logging and return an exit code."""
     seed = DEFAULT_SEED
     log_level = DEFAULT_LOG_LEVEL
     artifacts_dir_name = ARTIFACTS_DIR_NAME
 
-    # Ensure artifacts live relative to repo root
     repo_root = Path(__file__).resolve().parent
     artifacts_dir = (repo_root / artifacts_dir_name).resolve()
 
