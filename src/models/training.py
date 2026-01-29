@@ -714,6 +714,36 @@ def run_training_t8(  # pylint: disable=too-many-arguments,too-many-positional-a
                 "history": tr["history"],
             }
 
+    def _ci95_from_values(values):
+        """Compute mean/std and 95% CI using normal approximation."""
+        np_vals = np.asarray(values, dtype=float)
+        if np_vals.size < 2:
+            return {
+                "n": int(np_vals.size),
+                "mean": float(np_vals.mean()) if np_vals.size == 1 else None,
+                "std": None,
+                "sem": None,
+                "ci95_low": None,
+                "ci95_high": None,
+                "method": "normal_approx",
+            }
+        mean = float(np_vals.mean())
+        std = float(np_vals.std(ddof=1))
+        sem = float(std / max(1, np_vals.size) ** 0.5)
+        z = 1.96
+        return {
+            "n": int(np_vals.size),
+            "mean": float(mean),
+            "std": float(std),
+            "sem": float(sem),
+            "ci95_low": float(mean - z * sem),
+            "ci95_high": float(mean + z * sem),
+            "method": "normal_approx",
+        }
+
+    seed_vals = [float(r["best_val_macro_f1"]) for r in seed_rows]
+    seed_ci = _ci95_from_values(seed_vals)
+
     pd.DataFrame(all_hist).to_csv(train_log_csv, index=False)
 
     decision_rule = None
@@ -761,6 +791,7 @@ def run_training_t8(  # pylint: disable=too-many-arguments,too-many-positional-a
             "grid": grid_rows,
             "best_grid_val_macro_f1": float(best["val_macro_f1"]),
             "seed_results": seed_rows,
+            "seed_val_macro_f1_ci95": seed_ci,
             "best_seed": int(best_overall["seed"]) if best_overall["seed"] is not None else None,
         },
         "generated_at_utc": utc_now_iso(),
@@ -783,6 +814,7 @@ def run_training_t8(  # pylint: disable=too-many-arguments,too-many-positional-a
         "stability": {
             "seeds": [int(s) for s in seeds],
             "seed_results": seed_rows,
+            "seed_val_macro_f1_ci95": seed_ci,
         },
         "artifacts": {
             "checkpoint": checkpoint_path.as_posix(),
