@@ -1,11 +1,12 @@
 """Feature analysis and representation impact (T7)."""
+# pylint: disable=invalid-name
+
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
 from src.config import (
     RET_WINDOW_LONG,
-    RET_WINDOW_SHORT,
     T7_FIXED_HORIZON,
     T7_FIXED_THRESHOLD,
     T7_HIST_SERIES_IDS,
@@ -16,14 +17,14 @@ from src.config import (
     TIME_SPLIT_VAL_END,
 )
 from src.data.features import (
-    _build_feature_frame,
+    BASE_FEATURE_COLUMNS,
     _build_sequence_arrays,
-    _make_labels,
+    _load_and_label_frame,
     _split_by_date,
 )
-from src.data.storage import _read_clean_tables_from_sqlite
 from src.metrics import _macro_f1
 from src.utils import (
+    _finalize_plot,
     _require_matplotlib,
     _require_numpy,
     _require_pandas,
@@ -33,7 +34,6 @@ from src.utils import (
     utc_now_iso,
 )
 
-
 def _standardize_train_apply(X_train, X_other):
     """Z-score standardize using train mean/std; guard against zero std."""
     np = __import__("numpy")
@@ -42,8 +42,7 @@ def _standardize_train_apply(X_train, X_other):
     sd = np.where(sd == 0, 1.0, sd)
     return (X_train - mu) / sd, (X_other - mu) / sd
 
-
-def _train_linear_probe_torch(
+def _train_linear_probe_torch(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     X_train,
     y_train,
     X_val,
@@ -62,7 +61,7 @@ def _train_linear_probe_torch(
 
     set_global_seeds(int(seed), logger)
 
-    device = torch.device("cpu")  # deterministic + tiny model
+    device = torch.device("cpu")
 
     Xtr = torch.tensor(np.asarray(X_train, dtype=float), dtype=torch.float32, device=device)
     ytr = torch.tensor(np.asarray(y_train, dtype=int), dtype=torch.long, device=device)
@@ -72,8 +71,10 @@ def _train_linear_probe_torch(
     n_features = int(Xtr.shape[1])
     model = torch.nn.Linear(n_features, 3, bias=True).to(device)
 
-    # Train-only inverse-frequency class weights (normalized mean=1)
-    counts = np.bincount(np.asarray(y_train, dtype=int), minlength=3).astype(float)
+    counts = np.asarray(
+        np.bincount(np.asarray(y_train, dtype=int), minlength=3),
+        dtype=float,
+    )
     safe = np.maximum(counts, 1.0)
     w = (safe.sum() / (3.0 * safe))
     w = w / max(1e-12, float(w.mean()))
@@ -101,8 +102,11 @@ def _train_linear_probe_torch(
         model.eval()
         with torch.no_grad():
             va_logits = model(Xva)
-            va_pred = va_logits.argmax(dim=-1).detach().cpu().numpy().astype(int).tolist()
-        va_true = yva.detach().cpu().numpy().astype(int).tolist()
+            va_pred = np.asarray(
+                va_logits.argmax(dim=-1).detach().cpu().numpy(),
+                dtype=int,
+            ).tolist()
+        va_true = np.asarray(yva.detach().cpu().numpy(), dtype=int).tolist()
         va_f1 = float(_macro_f1(va_true, va_pred))
 
         if va_f1 > best_f1 + 1e-12:
@@ -119,7 +123,6 @@ def _train_linear_probe_torch(
         best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
 
     return {"best_val_macro_f1": float(best_f1), "state_dict": best_state}
-
 
 def _predict_linear_probe_torch(state_dict, X, logger: logging.Logger):
     """Predict with a trained linear probe."""
@@ -138,8 +141,15 @@ def _predict_linear_probe_torch(state_dict, X, logger: logging.Logger):
         pred = logits.argmax(dim=-1).detach().cpu().numpy().astype(int).tolist()
     return [int(x) for x in pred]
 
-
-def _save_barplot(path: Path, labels: Sequence[str], values: Sequence[float], title: str, xlabel: str, ylabel: str, top_k: int = 30) -> None:
+def _save_barplot(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+    path: Path,
+    labels: Sequence[str],
+    values: Sequence[float],
+    title: str,
+    xlabel: str,
+    ylabel: str,
+    top_k: int = 30,
+) -> None:
     """Save a simple bar plot for the top_k absolute values."""
     plt = _require_matplotlib(logging.getLogger("pipeline"))
 
@@ -159,10 +169,7 @@ def _save_barplot(path: Path, labels: Sequence[str], values: Sequence[float], ti
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
     fig.tight_layout()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path.as_posix(), dpi=200)
-    plt.close(fig)
-
+    _finalize_plot(fig, path, plt, dpi=200)
 
 def _save_hist(path: Path, series, title: str, xlabel: str) -> None:
     """Save a histogram for a numeric pandas Series."""
@@ -175,10 +182,7 @@ def _save_hist(path: Path, series, title: str, xlabel: str) -> None:
     ax.set_xlabel(xlabel)
     ax.set_ylabel("Count")
     fig.tight_layout()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path.as_posix(), dpi=200)
-    plt.close(fig)
-
+    _finalize_plot(fig, path, plt, dpi=200)
 
 def _save_corr_heatmap(path: Path, corr_df, title: str) -> None:
     """Save a correlation heatmap for a small correlation DataFrame."""
@@ -197,12 +201,9 @@ def _save_corr_heatmap(path: Path, corr_df, title: str) -> None:
     ax.set_yticklabels(labels, fontsize=7)
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     fig.tight_layout()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path.as_posix(), dpi=220)
-    plt.close(fig)
+    _finalize_plot(fig, path, plt, dpi=220)
 
-
-def run_feature_analysis_t7(
+def run_feature_analysis_t7(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
     paths: Dict[str, Path],
     logger: logging.Logger,
     db_path: str,
@@ -233,7 +234,6 @@ def run_feature_analysis_t7(
         "series_ids": list(series_ids),
     }
 
-    # Freeze (H, theta) for report consistency with the final T8 configuration.
     horizon = int(T7_FIXED_HORIZON)
     theta = float(T7_FIXED_THRESHOLD)
 
@@ -245,25 +245,17 @@ def run_feature_analysis_t7(
     }
     logger.info("T7 using fixed config: %s (args_received=%s)", used_cfg, args_received)
 
-    prices_df, external_df = _read_clean_tables_from_sqlite(db_path=db_path, logger=logger)
-    feat_df, feature_cols = _build_feature_frame(
-        prices_df=prices_df,
-        external_long_df=external_df,
-        series_ids=series_ids,
-        logger=logger,
-    )
-    labeled = _make_labels(feat_df, horizon=horizon, theta=theta, logger=logger)
+    labeled, feature_cols = _load_and_label_frame(db_path, series_ids, horizon, theta, logger)
 
-    # Drop last horizon rows (no label)
-    if horizon > 0 and len(labeled) > horizon:
-        labeled = labeled.iloc[:-horizon].copy()
+    def _split_label(d: str) -> str:
+        if d <= TIME_SPLIT_TRAIN_END:
+            return "train"
+        if d <= TIME_SPLIT_VAL_END:
+            return "val"
+        return "test"
 
-    # Split rows by date for feature analysis (train/val only to avoid peeking)
-    labeled["split"] = labeled["date_str"].apply(
-        lambda d: "train" if d <= TIME_SPLIT_TRAIN_END else ("val" if d <= TIME_SPLIT_VAL_END else "test")
-    )
+    labeled["split"] = labeled["date_str"].apply(_split_label)
 
-    # --- Missingness (train+val only) ---
     tv = labeled[labeled["split"].isin(["train", "val"])].copy()
     miss_rates = {c: float(tv[c].isna().mean()) for c in feature_cols}
 
@@ -282,13 +274,12 @@ def run_feature_analysis_t7(
         top_k=30,
     )
 
-    # --- Distribution sanity (train+val only) ---
     hist_paths: List[str] = []
     key_hists = [
         ("close_ret_1d", "Daily close return"),
         (f"ret_std_{RET_WINDOW_LONG}", f"{RET_WINDOW_LONG}d return volatility"),
     ]
-    # Add a couple of externals if present
+
     for sid in T7_HIST_SERIES_IDS:
         col = f"{sid}_level"
         if col in tv.columns:
@@ -300,7 +291,6 @@ def run_feature_analysis_t7(
             _save_hist(p, tv[col], title=f"T7 Distribution: {title} (train+val)", xlabel=col)
             hist_paths.append(p.as_posix())
 
-    # --- Outlier counts (robust z using MAD) ---
     out_rows = []
     for c in feature_cols:
         s = tv[c]
@@ -320,38 +310,25 @@ def run_feature_analysis_t7(
         by=["n_outliers_rz_gt6", "rate"], ascending=False
     ).to_csv(out_csv, index=False)
 
-    # --- Correlation / redundancy (train+val only) ---
     tv_num = tv[feature_cols].copy()
     corr = tv_num.corr(method="pearson", min_periods=200)
 
-    # Top highly correlated pairs
     pairs = []
     cols = list(corr.columns)
-    for i in range(len(cols)):
+    for i, col_i in enumerate(cols):
         for j in range(i + 1, len(cols)):
             v = corr.iloc[i, j]
             if pd.notna(v) and abs(float(v)) >= 0.95:
-                pairs.append((cols[i], cols[j], float(v)))
+                pairs.append((col_i, cols[j], float(v)))
     pairs = sorted(pairs, key=lambda x: abs(x[2]), reverse=True)
 
     corr_pairs_csv = paths["metrics"] / "t7_corr_pairs_abs_ge_0p95.csv"
-    pd.DataFrame(pairs, columns=["feature_a", "feature_b", "corr"]).to_csv(corr_pairs_csv, index=False)
+    pd.DataFrame(pairs, columns=["feature_a", "feature_b", "corr"]).to_csv(
+        corr_pairs_csv,
+        index=False,
+    )
 
-    # Heatmap for a manageable subset: all price features + external levels (not chg)
-    subset = [
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "log_close",
-        "log_volume",
-        "close_ret_1d",
-        f"ret_mean_{RET_WINDOW_SHORT}",
-        f"ret_std_{RET_WINDOW_SHORT}",
-        f"ret_mean_{RET_WINDOW_LONG}",
-        f"ret_std_{RET_WINDOW_LONG}",
-    ]
+    subset = list(BASE_FEATURE_COLUMNS)
     for sid in series_ids:
         lev = f"{sid}_level"
         if lev in corr.columns:
@@ -361,14 +338,20 @@ def run_feature_analysis_t7(
     if len(subset) >= 2:
         corr_subset = corr.loc[subset, subset]
         corr_heat = paths["figures"] / "t7_corr_heatmap_subset.png"
-        _save_corr_heatmap(corr_heat, corr_subset, title="T7 Correlation heatmap (subset, train+val)")
+        _save_corr_heatmap(
+            corr_heat,
+            corr_subset,
+            title="T7 Correlation heatmap (subset, train+val)",
+        )
     else:
         corr_heat = None
 
-    # --- Validation ablations (linear probe) ---
-    # Use last timestep features from sequence windows to match the eventual LSTM decision point.
-    # Build sequences from labeled frame to ensure the same cleaning rules apply.
-    X_all, y_all, d_all = _build_sequence_arrays(df=labeled, feature_cols=feature_cols, lookback=lookback, logger=logger)
+    X_all, y_all, d_all = _build_sequence_arrays(
+        df=labeled,
+        feature_cols=feature_cols,
+        lookback=lookback,
+        logger=logger,
+    )
     splits = _split_by_date(d_all)
     splits_arr = np.asarray(splits)
 
@@ -383,29 +366,15 @@ def run_feature_analysis_t7(
     yva = y_all[val_mask]
 
     if len(ytr) == 0 or len(yva) == 0:
-        raise RuntimeError(f"T7 ablations require non-empty train/val splits; train={len(ytr)} val={len(yva)}")
+        raise RuntimeError(
+            "T7 ablations require non-empty train/val splits; "
+            f"train={len(ytr)} val={len(yva)}"
+        )
 
     feat_names = [str(x) for x in list(feature_cols)]
     name_to_idx = {n: i for i, n in enumerate(feat_names)}
 
-    price_core = [
-        name_to_idx[n]
-        for n in [
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "log_close",
-            "log_volume",
-            "close_ret_1d",
-            f"ret_mean_{RET_WINDOW_SHORT}",
-            f"ret_std_{RET_WINDOW_SHORT}",
-            f"ret_mean_{RET_WINDOW_LONG}",
-            f"ret_std_{RET_WINDOW_LONG}",
-        ]
-        if n in name_to_idx
-    ]
+    price_core = [name_to_idx[n] for n in BASE_FEATURE_COLUMNS if n in name_to_idx]
 
     ext_level = [i for i, n in enumerate(feat_names) if n.endswith("_level")]
     ext_chg = [i for i, n in enumerate(feat_names) if n.endswith("_chg_1d")]
@@ -413,16 +382,19 @@ def run_feature_analysis_t7(
     base_idxs = list(range(len(feat_names)))
 
     ablations: List[Tuple[str, List[int]]] = []
-    # Coarse sets
+
     ablations.append(("ALL", base_idxs))
     ablations.append(("PRICE_ONLY", price_core))
     ablations.append(("EXTERNAL_ONLY", ext_level + ext_chg))
     ablations.append(("NO_EXT_CHG", price_core + ext_level))
     ablations.append(("NO_EXT_LEVEL", price_core + ext_chg))
 
-    # Drop each external series completely (both level and change)
     for sid in list(series_ids):
-        keep = [i for i, n in enumerate(feat_names) if not (n == f"{sid}_level" or n == f"{sid}_chg_1d")]
+        keep = [
+            i
+            for i, n in enumerate(feat_names)
+            if n not in (f"{sid}_level", f"{sid}_chg_1d")
+        ]
         ablations.append((f"DROP_{sid}", keep))
 
     results = []
@@ -436,7 +408,6 @@ def run_feature_analysis_t7(
         Xtr = Xtr_all[:, keep_idxs]
         Xva = Xva_all[:, keep_idxs]
 
-        # Standardize per ablation using train stats only
         Xtr_s, Xva_s = _standardize_train_apply(Xtr, Xva)
 
         tr_out = _train_linear_probe_torch(
@@ -452,7 +423,13 @@ def run_feature_analysis_t7(
         yhat = _predict_linear_probe_torch(tr_out["state_dict"], Xva_s, logger)
         mf1 = float(_macro_f1(yva_list, [int(x) for x in yhat]))
 
-        results.append({"ablation": str(name), "n_features": int(len(keep_idxs)), "val_macro_f1": float(mf1)})
+        results.append(
+            {
+                "ablation": str(name),
+                "n_features": int(len(keep_idxs)),
+                "val_macro_f1": float(mf1),
+            }
+        )
 
     results_df = pd.DataFrame(results).sort_values("val_macro_f1", ascending=False)
     ablation_csv = paths["metrics"] / "t7_ablations_val_macro_f1.csv"
@@ -472,10 +449,12 @@ def run_feature_analysis_t7(
     t7_ablations_artifacts = {
         "csv": ablation_csv.as_posix(),
         "plot": abl_plot.as_posix(),
-        "note": "Linear probe (multinomial logistic regression) trained on last-timestep features; evaluated on validation macro-F1.",
+        "note": (
+            "Linear probe (multinomial logistic regression) trained on last-timestep "
+            "features; evaluated on validation macro-F1."
+        ),
     }
 
-    # Write a single summary JSON for the report
     summary = {
         "generated_at_utc": utc_now_iso(),
         "parameters": {
@@ -504,10 +483,22 @@ def run_feature_analysis_t7(
         },
         "ablations": t7_ablations_artifacts,
         "notes": [
-            "All statistics and ablations are computed on train/val only; test is not used for selection.",
-            "External series are already aligned to SPY trading days and forward-filled (no backfill).",
-            "Ablations are computed using a trained linear probe on last-timestep features (train->val).",
-            "For report consistency, (H,theta) are manually frozen to match the final T8 configuration.",
+            (
+                "All statistics and ablations are computed on train/val only; test is "
+                "not used for selection."
+            ),
+            (
+                "External series are already aligned to SPY trading days and "
+                "forward-filled (no backfill)."
+            ),
+            (
+                "Ablations are computed using a trained linear probe on last-timestep "
+                "features (train->val)."
+            ),
+            (
+                "For report consistency, (H,theta) are manually frozen to match the "
+                "final T8 configuration."
+            ),
         ],
     }
 

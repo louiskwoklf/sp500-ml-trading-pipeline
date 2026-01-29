@@ -1,5 +1,6 @@
 """Model evaluation and backtesting (T8)."""
 import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
@@ -17,6 +18,7 @@ from src.data.storage import _sqlite_connect
 from src.metrics import _accuracy, _confusion_3, _macro_f1
 from src.models.training import _load_seq_npz, _predict_torch
 from src.utils import (
+    _finalize_plot,
     _require_matplotlib,
     _require_numpy,
     _require_pandas,
@@ -24,7 +26,6 @@ from src.utils import (
     _write_json,
     utc_now_iso,
 )
-
 
 def _save_confusion_plot(path: Path, cm, title: str) -> None:
     """Save a confusion matrix plot."""
@@ -44,10 +45,7 @@ def _save_confusion_plot(path: Path, cm, title: str) -> None:
             ax.text(j, i, str(int(cm[i][j])), ha="center", va="center")
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     fig.tight_layout()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path.as_posix(), dpi=220)
-    plt.close(fig)
-
+    _finalize_plot(fig, path, plt, dpi=220)
 
 def _apply_action_long_only(prev_pos: int, action: int) -> int:
     """Apply a Buy/Hold/Sell action to a *long-only* position state.
@@ -74,12 +72,17 @@ def _apply_action_long_only(prev_pos: int, action: int) -> int:
         return 0
     return 1 if p == 1 else 0
 
-
-def _compute_equity_curve(dates: Sequence[str], closes: Sequence[float], actions: Sequence[int], cost_rate: float):
+def _compute_equity_curve(
+    dates: Sequence[str],
+    closes: Sequence[float],
+    actions: Sequence[int],
+    cost_rate: float,
+):
     """Backtest a long-only equity curve.
 
     Framing:
-    - We assume the policy chooses an action at each date `t` using information up to the close of `t`.
+    - We assume the policy chooses an action at each date `t` using information up to
+      the close of `t`.
     - The resulting position is held over the next close-to-close interval (t -> t+1).
 
     Transaction costs:
@@ -95,17 +98,17 @@ def _compute_equity_curve(dates: Sequence[str], closes: Sequence[float], actions
 
     equity = [1.0]
     positions: List[int] = []
-    prev_pos = 0  # start flat
+    prev_pos = 0
 
     for i in range(len(dates) - 1):
-        # Decide position for interval (t -> t+1) based on action at t
+
         pos = _apply_action_long_only(prev_pos, int(actions[i]))
         positions.append(int(pos))
 
         c0 = float(closes[i])
         c1 = float(closes[i + 1])
-        if (c0 != c0) or (c1 != c1) or c0 <= 0.0 or c1 <= 0.0:
-            # Missing/invalid close; skip return contribution but still apply any trade cost.
+        if math.isnan(c0) or math.isnan(c1) or c0 <= 0.0 or c1 <= 0.0:
+
             ret = 0.0
         else:
             ret = (c1 / c0) - 1.0
@@ -120,8 +123,13 @@ def _compute_equity_curve(dates: Sequence[str], closes: Sequence[float], actions
     positions.append(int(prev_pos))
     return {"dates": list(dates), "equity": equity, "positions": positions}
 
-
-def _save_equity_plot(path: Path, dates: Sequence[str], equity: Sequence[float], bench: Sequence[float], title: str) -> None:
+def _save_equity_plot(
+    path: Path,
+    _dates: Sequence[str],
+    equity: Sequence[float],
+    bench: Sequence[float],
+    title: str,
+) -> None:
     """Save equity curve plot vs benchmark."""
     plt = _require_matplotlib(logging.getLogger("pipeline"))
     fig = plt.figure(figsize=(9, 4.6))
@@ -133,17 +141,15 @@ def _save_equity_plot(path: Path, dates: Sequence[str], equity: Sequence[float],
     ax.set_ylabel("Equity")
     ax.legend()
     fig.tight_layout()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path.as_posix(), dpi=220)
-    plt.close(fig)
-
+    _finalize_plot(fig, path, plt, dpi=220)
 
 def _read_close_series_for_dates(db_path: str, dates: Sequence[str], logger: logging.Logger):
     """Fetch close prices for the given dates from SQLite clean_prices."""
     pd = _require_pandas(logger)
     conn = _sqlite_connect(Path(db_path))
     try:
-        q = "SELECT date, close FROM clean_prices WHERE date IN ({})".format(",".join(["?"] * len(dates)))
+        placeholders = ",".join(["?"] * len(dates))
+        q = f"SELECT date, close FROM clean_prices WHERE date IN ({placeholders})"
         df = pd.read_sql_query(q, conn, params=list(dates))
     finally:
         conn.close()
@@ -164,8 +170,13 @@ def _read_close_series_for_dates(db_path: str, dates: Sequence[str], logger: log
         logger.warning("Missing close prices for %d/%d backtest dates", missing, len(dates))
     return closes
 
-
-def _ma_crossover_actions(db_path: str, dates: Sequence[str], short_w: int, long_w: int, logger: logging.Logger):
+def _ma_crossover_actions(
+    db_path: str,
+    dates: Sequence[str],
+    short_w: int,
+    long_w: int,
+    logger: logging.Logger,
+):
     """Moving-average crossover baseline producing actions in {0,1,2} (long-only).
 
     Interpretation:
@@ -199,13 +210,12 @@ def _ma_crossover_actions(db_path: str, dates: Sequence[str], short_w: int, long
             return 0
         return 1
 
-    df["action"] = [int(_sig(ms, ml)) for ms, ml in zip(df["ma_s"], df["ma_l"]) ]
+    df["action"] = [int(_sig(ms, ml)) for ms, ml in zip(df["ma_s"], df["ma_l"])]
 
     mp = {str(r["date"]): int(r["action"]) for _, r in df.iterrows()}
     return [int(mp.get(str(d), 1)) for d in dates]
 
-
-def run_evaluation_t8(
+def run_evaluation_t8(  # pylint: disable=too-many-locals,too-many-statements
     paths: Dict[str, Path],
     logger: logging.Logger,
     db_path: str,
@@ -226,7 +236,11 @@ def run_evaluation_t8(
 
     if out_json.exists() and out_csv.exists():
         logger.info("T8 test results already exist; skipping test evaluation")
-        return {"test_results_json": out_json.as_posix(), "test_results_csv": out_csv.as_posix(), "skipped": True}
+        return {
+            "test_results_json": out_json.as_posix(),
+            "test_results_csv": out_csv.as_posix(),
+            "skipped": True,
+        }
 
     if not Path(checkpoint_path).exists():
         raise RuntimeError(f"Checkpoint not found: {checkpoint_path}")
@@ -249,26 +263,25 @@ def run_evaluation_t8(
     horizon = int(cfg.get("H", LABEL_HORIZON_DAYS))
     theta = float(cfg.get("theta", RETURN_THRESHOLD))
 
-    ds = build_dataset_t5(
-        paths=paths,
-        logger=logger,
-        db_path=db_path,
-        series_ids=series_ids,
-        lookback=lookback,
-        horizon=horizon,
-        theta=theta,
-    )
+    ds = build_dataset_t5(paths, logger, db_path, series_ids, lookback, horizon, theta)
     loaded = _load_seq_npz(ds["npz_path"], logger)
 
-    X_test = loaded["X_test"]
+    x_test = loaded["X_test"]
     y_test = loaded["y_test"]
     d_test = [str(x) for x in loaded["d_test"].tolist()]
 
     device_str = str(cfg.get("device", "cpu"))
 
-    y_pred = _predict_torch(state, mu, sd, X_test, device_str=device_str, logger=logger, decision_rule=decision_rule if isinstance(decision_rule, dict) else None)
+    y_pred = _predict_torch(
+        state,
+        mu,
+        sd,
+        x_test,
+        device_str=device_str,
+        logger=logger,
+        decision_rule=decision_rule if isinstance(decision_rule, dict) else None,
+    )
 
-    # Diagnostics: prediction distribution on test
     true_counts = {
         "sell": int((y_test == 0).sum()),
         "hold": int((y_test == 1).sum()),
@@ -315,7 +328,6 @@ def run_evaluation_t8(
 
     closes = _read_close_series_for_dates(db_path=db_path, dates=d_test, logger=logger)
 
-    # Buy & Hold benchmark: buy once at the start, then hold (no repeated buys).
     bench_actions = [2] + [1 for _ in range(max(0, len(d_test) - 1))]
 
     cost_rate = BACKTEST_COST_RATE
@@ -325,20 +337,56 @@ def run_evaluation_t8(
     eq_model_cost = _compute_equity_curve(d_test, closes, y_pred, cost_rate=cost_rate_sensitivity)
 
     eq_path = figs_dir / "t8_equity_curve_test.png"
-    _save_equity_plot(eq_path, eq_model["dates"], eq_model["equity"], eq_bench["equity"], title="T8 Backtest (Test 2025): Long-only")
+    _save_equity_plot(
+        eq_path,
+        eq_model["dates"],
+        eq_model["equity"],
+        eq_bench["equity"],
+        title="T8 Backtest (Test 2025): Long-only",
+    )
 
     rows = [
-        {"model": "LSTMPolicyNet", "split": "test", "accuracy": float(model_acc), "macro_f1": float(model_f1)},
-        {"model": "AlwaysHold", "split": "test", "accuracy": float(hold_acc), "macro_f1": float(hold_f1)},
-        {"model": "AlwaysSell", "split": "test", "accuracy": float(sell_acc), "macro_f1": float(sell_f1)},
-        {"model": "AlwaysBuy", "split": "test", "accuracy": float(buy_acc), "macro_f1": float(buy_f1)},
-        {"model": f"MACrossover({MA_SHORT_WINDOW},{MA_LONG_WINDOW})", "split": "test", "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
+        {
+            "model": "LSTMPolicyNet",
+            "split": "test",
+            "accuracy": float(model_acc),
+            "macro_f1": float(model_f1),
+        },
+        {
+            "model": "AlwaysHold",
+            "split": "test",
+            "accuracy": float(hold_acc),
+            "macro_f1": float(hold_f1),
+        },
+        {
+            "model": "AlwaysSell",
+            "split": "test",
+            "accuracy": float(sell_acc),
+            "macro_f1": float(sell_f1),
+        },
+        {
+            "model": "AlwaysBuy",
+            "split": "test",
+            "accuracy": float(buy_acc),
+            "macro_f1": float(buy_f1),
+        },
+        {
+            "model": f"MACrossover({MA_SHORT_WINDOW},{MA_LONG_WINDOW})",
+            "split": "test",
+            "accuracy": float(ma_acc),
+            "macro_f1": float(ma_f1),
+        },
     ]
     pd.DataFrame(rows).to_csv(out_csv, index=False)
 
     out = {
         "generated_at_utc": utc_now_iso(),
-        "config": {"lookback": lookback, "H": horizon, "theta": float(theta), "series_ids": list(series_ids)},
+        "config": {
+            "lookback": lookback,
+            "H": horizon,
+            "theta": float(theta),
+            "series_ids": list(series_ids),
+        },
         "metrics": {
             "lstm_policy": {
                 "accuracy": float(model_acc),
@@ -350,15 +398,26 @@ def run_evaluation_t8(
             "always_hold": {"accuracy": float(hold_acc), "macro_f1": float(hold_f1)},
             "always_sell": {"accuracy": float(sell_acc), "macro_f1": float(sell_f1)},
             "always_buy": {"accuracy": float(buy_acc), "macro_f1": float(buy_f1)},
-            "ma_crossover": {"short": MA_SHORT_WINDOW, "long": MA_LONG_WINDOW, "accuracy": float(ma_acc), "macro_f1": float(ma_f1)},
+            "ma_crossover": {
+                "short": MA_SHORT_WINDOW,
+                "long": MA_LONG_WINDOW,
+                "accuracy": float(ma_acc),
+                "macro_f1": float(ma_f1),
+            },
         },
         "backtest": {
             "transaction_cost_rate": float(cost_rate),
-            "equity_final_policy": float(eq_model["equity"][-1]) if eq_model["equity"] else None,
-            "equity_final_buy_hold": float(eq_bench["equity"][-1]) if eq_bench["equity"] else None,
+            "equity_final_policy": (
+                float(eq_model["equity"][-1]) if eq_model["equity"] else None
+            ),
+            "equity_final_buy_hold": (
+                float(eq_bench["equity"][-1]) if eq_bench["equity"] else None
+            ),
             "sensitivity": {
                 "transaction_cost_rate": float(cost_rate_sensitivity),
-                "equity_final_policy": float(eq_model_cost["equity"][-1]) if eq_model_cost["equity"] else None,
+                "equity_final_policy": (
+                    float(eq_model_cost["equity"][-1]) if eq_model_cost["equity"] else None
+                ),
             },
             "equity_curve_plot": eq_path.as_posix(),
         },
@@ -370,10 +429,22 @@ def run_evaluation_t8(
             "dataset_summary": ds["summary_path"],
         },
         "notes": [
-            "Test evaluation is written once; subsequent pipeline runs will not overwrite it unless you delete the results files.",
-            "Backtest is long-only (flat/long). Actions are applied as a state machine; transaction costs apply only when the position changes (enter/exit).",
-            "Default backtest uses zero transaction cost (not specified in the assignment); a small-cost sensitivity is also reported.",
-            "Buy & Hold benchmark is implemented as a single Buy on the first day followed by Hold thereafter.",
+            (
+                "Test evaluation is written once; subsequent pipeline runs will not overwrite "
+                "it unless you delete the results files."
+            ),
+            (
+                "Backtest is long-only (flat/long). Actions are applied as a state machine; "
+                "transaction costs apply only when the position changes (enter/exit)."
+            ),
+            (
+                "Default backtest uses zero transaction cost (not specified in the assignment); "
+                "a small-cost sensitivity is also reported."
+            ),
+            (
+                "Buy & Hold benchmark is implemented as a single Buy on the first day "
+                "followed by Hold thereafter."
+            ),
         ],
     }
 
@@ -381,4 +452,8 @@ def run_evaluation_t8(
     logger.info("T8 wrote test results: %s", out_json.as_posix())
     logger.info("T8 wrote results table: %s", out_csv.as_posix())
 
-    return {"test_results_json": out_json.as_posix(), "test_results_csv": out_csv.as_posix(), "skipped": False}
+    return {
+        "test_results_json": out_json.as_posix(),
+        "test_results_csv": out_csv.as_posix(),
+        "skipped": False,
+    }

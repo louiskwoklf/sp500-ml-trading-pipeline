@@ -3,7 +3,6 @@ import json
 import logging
 import platform
 import sys
-import time
 from pathlib import Path
 from typing import Dict
 
@@ -28,10 +27,9 @@ from src.models.evaluation import run_evaluation_t8
 from src.models.training import run_training_t8
 from src.utils import end_stage, log_stage, utc_now_iso
 
-
 def run_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> None:
     """Run the end-to-end pipeline from acquisition through evaluation."""
-    # 1) Collect data (T3: discovery + acquisition)
+
     t0 = log_stage(logger, "collect_data")
     acquisition = collect_data(
         paths=paths,
@@ -49,7 +47,6 @@ def run_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> N
     )
     end_stage(logger, "collect_data", t0)
 
-    # 2) Validate data
     t0 = log_stage(logger, "validate_data")
     result = validate_and_store_sqlite(
         paths=paths,
@@ -68,12 +65,10 @@ def run_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> N
     )
     end_stage(logger, "validate_data", t0)
 
-    # 3) Store data
     t0 = log_stage(logger, "store_data")
     logger.info("Storage already completed as part of T4 (validate_and_store_sqlite)")
     end_stage(logger, "store_data", t0)
 
-    # 4) Dataset construction + sampling (T5)
     t0 = log_stage(logger, "build_dataset_t5")
     dataset_result = build_dataset_t5(
         paths=paths,
@@ -97,7 +92,6 @@ def run_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> N
     )
     end_stage(logger, "build_dataset_t5", t0)
 
-    # 5) Analyse + save plots (runs T7 feature analysis and writes figures/metrics)
     t0 = log_stage(logger, "analyse_data_and_save_plots")
     t7_result = run_feature_analysis_t7(
         paths=paths,
@@ -111,7 +105,6 @@ def run_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> N
     logger.info("T7 feature analysis summary: %s", t7_result["summary_json"])
     end_stage(logger, "analyse_data_and_save_plots", t0)
 
-    # 6) Train model (T8)
     t0 = log_stage(logger, "train_model")
     t8_train = run_training_t8(
         paths=paths,
@@ -134,7 +127,6 @@ def run_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> N
     )
     end_stage(logger, "train_model", t0)
 
-    # 7) Evaluate model (T8) — test once, baselines + backtest
     t0 = log_stage(logger, "evaluate_model")
     t8_eval = run_evaluation_t8(
         paths=paths,
@@ -150,7 +142,6 @@ def run_pipeline(seed: int, paths: Dict[str, Path], logger: logging.Logger) -> N
     )
     end_stage(logger, "evaluate_model", t0)
 
-    # Write "proof of run" metadata artifact
     meta = {
         "status": "ok",
         "timestamp_utc": utc_now_iso(),

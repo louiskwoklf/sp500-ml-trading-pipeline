@@ -31,8 +31,8 @@ def main() -> int:
 
     try:
         run_pipeline(seed, paths, logger)
-    except Exception:
-        logger.exception("Pipeline crashed unexpectedly.")
+    except (RuntimeError, OSError, ValueError) as exc:
+        logger.exception("Pipeline crashed unexpectedly: %s", exc)
         return 1
 
     logger.info("Pipeline finished in %.2fs", time.time() - start)

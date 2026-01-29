@@ -1,4 +1,6 @@
 """Training helpers for the T8 model."""
+# pylint: disable=invalid-name
+
 import logging
 import time
 from pathlib import Path
@@ -16,6 +18,10 @@ from src.utils import (
     utc_now_iso,
 )
 
+_DEFAULT_SELL_PROB_THRESHOLD = 0.55
+_DEFAULT_SELL_MARGIN = 0.05
+_DEFAULT_BUY_PROB_THRESHOLD = 0.0
+_DEFAULT_BUY_MARGIN = 0.0
 
 class _SeqDataset:
     """Torch dataset for sequence classification."""
@@ -29,7 +35,6 @@ class _SeqDataset:
 
     def __getitem__(self, idx):
         return self.X[idx], self.y[idx]
-
 
 def _load_seq_npz(npz_path: str, logger: logging.Logger):
     """Load the sequence dataset NPZ produced by T5."""
@@ -57,7 +62,6 @@ def _load_seq_npz(npz_path: str, logger: logging.Logger):
     )
     return out
 
-
 def _standardize_sequences_train_apply(X_train, X_other, logger: logging.Logger):
     """Standardize sequences using train mean/std across (N,L)."""
     np = _require_numpy(logger)
@@ -68,7 +72,6 @@ def _standardize_sequences_train_apply(X_train, X_other, logger: logging.Logger)
     X_other_s = (X_other - mu) / sd
     return X_train_s, X_other_s, mu, sd
 
-
 def _policy_actions_from_logits(logits):
     """Legacy policy layer: argmax over logits -> action labels in {0,1,2}.
 
@@ -77,8 +80,11 @@ def _policy_actions_from_logits(logits):
     """
     return logits.argmax(dim=-1)
 
-
-def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float]] = None):
+def _actions_from_probs_long_only(
+    probs,
+    decision_rule: Optional[Dict[str, float]] = None,
+    logger: Optional[logging.Logger] = None,
+):
     """Map class probabilities -> actions {0,1,2} using a long-only decision rule.
 
     Default behavior is argmax. If `decision_rule` is provided with type `sell_gate`,
@@ -92,12 +98,9 @@ def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float
 
     If Sell condition fails, the rule defaults to choosing between Hold/Buy.
     """
-    import torch
-    default_sell_prob_threshold = 0.55
-    default_sell_margin = 0.05
-    default_buy_prob_threshold = 0.0
-    default_buy_margin = 0.0
-
+    if logger is None:
+        logger = logging.getLogger("pipeline")
+    torch = _require_torch(logger)
     if decision_rule is None:
         return probs.argmax(dim=-1)
 
@@ -105,11 +108,10 @@ def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float
     if rule_type != "sell_gate":
         return probs.argmax(dim=-1)
 
-    # Defaults favor fewer sells.
-    sell_thr = float(decision_rule.get("sell_prob_threshold", default_sell_prob_threshold))
-    sell_margin = float(decision_rule.get("sell_margin", default_sell_margin))
-    buy_thr = float(decision_rule.get("buy_prob_threshold", default_buy_prob_threshold))
-    buy_margin = float(decision_rule.get("buy_margin", default_buy_margin))
+    sell_thr = float(decision_rule.get("sell_prob_threshold", _DEFAULT_SELL_PROB_THRESHOLD))
+    sell_margin = float(decision_rule.get("sell_margin", _DEFAULT_SELL_MARGIN))
+    buy_thr = float(decision_rule.get("buy_prob_threshold", _DEFAULT_BUY_PROB_THRESHOLD))
+    buy_margin = float(decision_rule.get("buy_margin", _DEFAULT_BUY_MARGIN))
 
     p_sell = probs[:, 0]
     p_hold = probs[:, 1]
@@ -118,16 +120,17 @@ def _actions_from_probs_long_only(probs, decision_rule: Optional[Dict[str, float
     sell_ok = (p_sell >= sell_thr) & ((p_sell - torch.maximum(p_hold, p_buy)) >= sell_margin)
     buy_ok = (p_buy >= buy_thr) & ((p_buy - p_hold) >= buy_margin)
 
-    # If sell is not triggered, choose between Hold and Buy.
-    actions = torch.where(
+    return torch.where(
         sell_ok,
         torch.zeros_like(p_sell, dtype=torch.long),
-        torch.where(buy_ok, torch.full_like(p_sell, 2, dtype=torch.long), torch.ones_like(p_sell, dtype=torch.long))
+        torch.where(
+            buy_ok,
+            torch.full_like(p_sell, 2, dtype=torch.long),
+            torch.ones_like(p_sell, dtype=torch.long),
+        ),
     )
-    return actions
 
-
-def _train_one_seed_torch(
+def _train_one_seed_torch(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-statements
     X_train,
     y_train,
     X_val,
@@ -151,25 +154,38 @@ def _train_one_seed_torch(
 
     Xtr_s, Xva_s, mu, sd = _standardize_sequences_train_apply(X_train, X_val, logger)
 
+    y_train_arr = np.asarray(y_train, dtype=int)
+    y_val_arr = np.asarray(y_val, dtype=int)
+
     Xtr_t = torch.tensor(Xtr_s, dtype=torch.float32)
-    ytr_t = torch.tensor(y_train.astype(int), dtype=torch.long)
+    ytr_t = torch.tensor(y_train_arr, dtype=torch.long)
     Xva_t = torch.tensor(Xva_s, dtype=torch.float32)
-    yva_t = torch.tensor(y_val.astype(int), dtype=torch.long)
+    yva_t = torch.tensor(y_val_arr, dtype=torch.long)
 
-    # --- Class-imbalance handling ---
-    counts_tr = np.bincount(y_train.astype(int), minlength=3)
-    counts_va = np.bincount(y_val.astype(int), minlength=3)
-    logger.info("T8 class counts (train): sell=%d hold=%d buy=%d", int(counts_tr[0]), int(counts_tr[1]), int(counts_tr[2]))
-    logger.info("T8 class counts (val):   sell=%d hold=%d buy=%d", int(counts_va[0]), int(counts_va[1]), int(counts_va[2]))
+    counts_tr = np.bincount(y_train_arr, minlength=3)
+    counts_va = np.bincount(y_val_arr, minlength=3)
+    logger.info(
+        "T8 class counts (train): sell=%d hold=%d buy=%d",
+        int(counts_tr[0]),
+        int(counts_tr[1]),
+        int(counts_tr[2]),
+    )
+    logger.info(
+        "T8 class counts (val):   sell=%d hold=%d buy=%d",
+        int(counts_va[0]),
+        int(counts_va[1]),
+        int(counts_va[2]),
+    )
 
-    # Inverse frequency weights, normalized to mean=1.0
-    safe = np.maximum(counts_tr.astype(float), 1.0)
+    safe = np.maximum(np.asarray(counts_tr, dtype=float), 1.0)
     w = (safe.sum() / (3.0 * safe))
     w = w / max(1e-12, float(w.mean()))
     class_w_t = torch.tensor(w, dtype=torch.float32).to(device)
-    logger.info("T8 class weights (train, normalized inv-freq): %s", [float(x) for x in w.tolist()])
+    logger.info(
+        "T8 class weights (train, normalized inv-freq): %s",
+        [float(x) for x in w.tolist()],
+    )
 
-    # Roughly balance minibatches
     imbalance_ratio = float(safe.max() / max(1.0, safe.min()))
 
     train_ds = _SeqDataset(Xtr_t, ytr_t)
@@ -180,7 +196,7 @@ def _train_one_seed_torch(
 
     if imbalance_ratio >= imbalance_ratio_threshold:
         inv_freq = 1.0 / safe
-        sample_w = inv_freq[y_train.astype(int)]
+        sample_w = inv_freq[y_train_arr]
         sample_w_t = torch.tensor(sample_w, dtype=torch.float32)
         sampler = torch.utils.data.WeightedRandomSampler(
             weights=sample_w_t,
@@ -207,11 +223,17 @@ def _train_one_seed_torch(
             super().__init__()
             self.inp = torch.nn.Linear(n_features, 128)
             self.act = torch.nn.ReLU()
-            self.lstm = torch.nn.LSTM(input_size=128, hidden_size=128, num_layers=2, batch_first=True)
+            self.lstm = torch.nn.LSTM(
+                input_size=128,
+                hidden_size=128,
+                num_layers=2,
+                batch_first=True,
+            )
             self.fc = torch.nn.Linear(128, 128)
             self.out = torch.nn.Linear(128, 3)
 
         def forward(self, x):
+            """Compute logits for each action class."""
             z = self.act(self.inp(x))
             z, _ = self.lstm(z)
             z_last = z[:, -1, :]
@@ -221,7 +243,7 @@ def _train_one_seed_torch(
 
     model = LSTMPolicyNet(n_features=int(X_train.shape[-1])).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
-    # Weighted CE to mitigate class imbalance (weights derived from train split).
+
     try:
         crit = torch.nn.CrossEntropyLoss(weight=class_w_t, label_smoothing=0.0)
     except TypeError:
@@ -302,13 +324,12 @@ def _train_one_seed_torch(
         "state_dict": best_state,
         "mu": np.asarray(mu, dtype=float),
         "sd": np.asarray(sd, dtype=float),
-        "class_counts_train": [int(x) for x in counts_tr.tolist()],
-        "class_counts_val": [int(x) for x in counts_va.tolist()],
+        "class_counts_train": [int(x) for x in list(counts_tr)],
+        "class_counts_val": [int(x) for x in list(counts_va)],
         "class_weights": [float(x) for x in w.tolist()],
     }
 
-
-def _predict_torch(
+def _predict_torch(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     state_dict,
     mu,
     sd,
@@ -323,15 +344,23 @@ def _predict_torch(
     device = torch.device(device_str)
 
     class LSTMPolicyNet(torch.nn.Module):
+        """Linear(128) -> LSTM(128) -> LSTM(128) -> Linear(128) + policy head."""
+
         def __init__(self, n_features: int):
             super().__init__()
             self.inp = torch.nn.Linear(n_features, 128)
             self.act = torch.nn.ReLU()
-            self.lstm = torch.nn.LSTM(input_size=128, hidden_size=128, num_layers=2, batch_first=True)
+            self.lstm = torch.nn.LSTM(
+                input_size=128,
+                hidden_size=128,
+                num_layers=2,
+                batch_first=True,
+            )
             self.fc = torch.nn.Linear(128, 128)
             self.out = torch.nn.Linear(128, 3)
 
         def forward(self, x):
+            """Compute logits for each action class."""
             z = self.act(self.inp(x))
             z, _ = self.lstm(z)
             z_last = z[:, -1, :]
@@ -348,12 +377,11 @@ def _predict_torch(
     with torch.no_grad():
         logits = model(X_t)
         probs = torch.softmax(logits, dim=-1)
-        acts_t = _actions_from_probs_long_only(probs, decision_rule=decision_rule)
+        acts_t = _actions_from_probs_long_only(probs, decision_rule=decision_rule, logger=logger)
         acts = acts_t.detach().cpu().numpy().tolist()
     return [int(a) for a in acts]
 
-
-def _calibrate_sell_gate_on_val(
+def _calibrate_sell_gate_on_val(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     state_dict,
     mu,
     sd,
@@ -375,15 +403,23 @@ def _calibrate_sell_gate_on_val(
     device = torch.device(device_str)
 
     class LSTMPolicyNet(torch.nn.Module):
+        """Linear(128) -> LSTM(128) -> LSTM(128) -> Linear(128) + policy head."""
+
         def __init__(self, n_features: int):
             super().__init__()
             self.inp = torch.nn.Linear(n_features, 128)
             self.act = torch.nn.ReLU()
-            self.lstm = torch.nn.LSTM(input_size=128, hidden_size=128, num_layers=2, batch_first=True)
+            self.lstm = torch.nn.LSTM(
+                input_size=128,
+                hidden_size=128,
+                num_layers=2,
+                batch_first=True,
+            )
             self.fc = torch.nn.Linear(128, 128)
             self.out = torch.nn.Linear(128, 3)
 
         def forward(self, x):
+            """Compute logits for each action class."""
             z = self.act(self.inp(x))
             z, _ = self.lstm(z)
             z_last = z[:, -1, :]
@@ -402,7 +438,6 @@ def _calibrate_sell_gate_on_val(
         logits = model(X_t)
         probs = torch.softmax(logits, dim=-1).detach().cpu()
 
-    # Grid: start near argmax behavior but allow stricter sells.
     sell_prob_thresholds = [0.33, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]
     sell_margins = [0.00, 0.02, 0.05, 0.08, 0.10, 0.15, 0.20]
 
@@ -417,11 +452,12 @@ def _calibrate_sell_gate_on_val(
         "val_pred_sell": None,
     }
 
-    # Baseline argmax
     base_pred = probs.argmax(dim=-1).numpy().tolist()
     best["val_macro_f1"] = float(_macro_f1(y_true, base_pred))
-    # false sells: pred=Sell (0) when true!=Sell
-    best["val_false_sells"] = int(sum(1 for yt, yp in zip(y_true, base_pred) if yp == 0 and yt != 0))
+
+    best["val_false_sells"] = int(
+        sum(1 for yt, yp in zip(y_true, base_pred) if yp == 0 and yt != 0)
+    )
     best["val_pred_sell"] = int(sum(1 for yp in base_pred if yp == 0))
 
     for thr in sell_prob_thresholds:
@@ -433,7 +469,7 @@ def _calibrate_sell_gate_on_val(
                 "buy_prob_threshold": 0.0,
                 "buy_margin": 0.0,
             }
-            acts_t = _actions_from_probs_long_only(probs, decision_rule=rule)
+            acts_t = _actions_from_probs_long_only(probs, decision_rule=rule, logger=logger)
             y_pred = acts_t.numpy().tolist()
             mf1 = float(_macro_f1(y_true, y_pred))
             false_sells = int(sum(1 for yt, yp in zip(y_true, y_pred) if yp == 0 and yt != 0))
@@ -443,10 +479,14 @@ def _calibrate_sell_gate_on_val(
             if mf1 > float(best["val_macro_f1"]):
                 better = True
             elif abs(mf1 - float(best["val_macro_f1"])) < 1e-12:
-                # Tie-break: reduce false sells; then reduce total sells.
+
                 if best["val_false_sells"] is None or false_sells < int(best["val_false_sells"]):
                     better = True
-                elif false_sells == int(best["val_false_sells"]) and best["val_pred_sell"] is not None and pred_sell < int(best["val_pred_sell"]):
+                elif (
+                    false_sells == int(best["val_false_sells"])
+                    and best["val_pred_sell"] is not None
+                    and pred_sell < int(best["val_pred_sell"])
+                ):
                     better = True
 
             if better:
@@ -461,7 +501,10 @@ def _calibrate_sell_gate_on_val(
                 )
 
     logger.info(
-        "T8 calibrated decision_rule (val): sell_thr=%.2f sell_margin=%.2f val_macro_f1=%.4f false_sells=%s pred_sell=%s",
+        (
+            "T8 calibrated decision_rule (val): sell_thr=%.2f sell_margin=%.2f "
+            "val_macro_f1=%.4f false_sells=%s pred_sell=%s"
+        ),
         float(best["sell_prob_threshold"]),
         float(best["sell_margin"]),
         float(best["val_macro_f1"]),
@@ -477,12 +520,13 @@ def _calibrate_sell_gate_on_val(
         "buy_margin": 0.0,
         "calibrated_on": "val",
         "val_macro_f1": float(best["val_macro_f1"]),
-        "val_false_sells": int(best["val_false_sells"]) if best["val_false_sells"] is not None else None,
+        "val_false_sells": (
+            int(best["val_false_sells"]) if best["val_false_sells"] is not None else None
+        ),
         "val_pred_sell": int(best["val_pred_sell"]) if best["val_pred_sell"] is not None else None,
     }
 
-
-def run_training_t8(
+def run_training_t8(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals,too-many-branches,too-many-statements
     paths: Dict[str, Path],
     logger: logging.Logger,
     db_path: str,
@@ -544,18 +588,21 @@ def run_training_t8(
             break
 
         ds = build_dataset_t5(
-            paths=paths,
-            logger=logger,
-            db_path=db_path,
-            series_ids=series_ids,
-            lookback=lookback,
-            horizon=int(horizon),
-            theta=float(theta),
+            paths,
+            logger,
+            db_path,
+            series_ids,
+            lookback,
+            int(horizon),
+            float(theta),
         )
         loaded = _load_seq_npz(ds["npz_path"], logger)
 
         remaining = total_budget_s - (time.time() - t_stage_start)
-        per_cfg_budget = max(per_cfg_budget_min_s, min(per_cfg_budget_max_s, remaining * per_cfg_budget_fraction))
+        per_cfg_budget = max(
+            per_cfg_budget_min_s,
+            min(per_cfg_budget_max_s, remaining * per_cfg_budget_fraction),
+        )
 
         tr = _train_one_seed_torch(
             X_train=loaded["X_train"],
@@ -598,13 +645,13 @@ def run_training_t8(
 
     if best["npz_path"] is None:
         ds_best = build_dataset_t5(
-            paths=paths,
-            logger=logger,
-            db_path=db_path,
-            series_ids=series_ids,
-            lookback=lookback,
-            horizon=int(best["H"]),
-            theta=float(best["theta"]),
+            paths,
+            logger,
+            db_path,
+            series_ids,
+            lookback,
+            int(best["H"]),
+            float(best["theta"]),
         )
         best["npz_path"] = ds_best["npz_path"]
         best["summary_path"] = ds_best["summary_path"]
@@ -618,10 +665,20 @@ def run_training_t8(
 
     seed_rows = []
     all_hist = []
-    best_overall = {"seed": None, "val_macro_f1": -1.0, "state_dict": None, "mu": None, "sd": None, "history": None}
+    best_overall = {
+        "seed": None,
+        "val_macro_f1": -1.0,
+        "state_dict": None,
+        "mu": None,
+        "sd": None,
+        "history": None,
+    }
 
     remaining_total = total_budget_s - (time.time() - t_stage_start)
-    per_seed_budget = max(per_seed_budget_min_s, min(per_seed_budget_max_s, remaining_total / max(1, len(seeds))))
+    per_seed_budget = max(
+        per_seed_budget_min_s,
+        min(per_seed_budget_max_s, remaining_total / max(1, len(seeds))),
+    )
 
     for s in seeds:
         if (time.time() - t_stage_start) > total_budget_s:
@@ -660,7 +717,11 @@ def run_training_t8(
     pd.DataFrame(all_hist).to_csv(train_log_csv, index=False)
 
     decision_rule = None
-    if best_overall.get("state_dict") is not None and best_overall.get("mu") is not None and best_overall.get("sd") is not None:
+    if (
+        best_overall.get("state_dict") is not None
+        and best_overall.get("mu") is not None
+        and best_overall.get("sd") is not None
+    ):
         try:
             decision_rule = _calibrate_sell_gate_on_val(
                 state_dict=best_overall["state_dict"],
@@ -671,8 +732,11 @@ def run_training_t8(
                 device_str=device_str,
                 logger=logger,
             )
-        except Exception as exc:
-            logger.warning("T8 decision rule calibration failed; falling back to argmax. Error: %s", str(exc))
+        except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+            logger.warning(
+                "T8 decision rule calibration failed; falling back to argmax. Error: %s",
+                str(exc),
+            )
             decision_rule = None
 
     save_obj = {

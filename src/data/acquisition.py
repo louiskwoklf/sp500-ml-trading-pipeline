@@ -1,7 +1,7 @@
 """Data acquisition from Stooq and FRED."""
 import logging
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict
 
 from src.utils import (
     _download_bytes,
@@ -12,7 +12,6 @@ from src.utils import (
     _write_json,
     utc_now_iso,
 )
-
 
 def acquire_spy_from_stooq(
     paths: Dict[str, Path],
@@ -50,7 +49,6 @@ def acquire_spy_from_stooq(
     sha = _sha256_bytes(raw)
     df = _read_csv_bytes(raw, logger=logger)
 
-    # Normalize columns
     df.columns = [c.strip().lower() for c in df.columns]
     if "date" not in df.columns:
         raise RuntimeError("Stooq CSV missing 'Date' column")
@@ -58,17 +56,14 @@ def acquire_spy_from_stooq(
     df["date"] = pd.to_datetime(df["date"], utc=False)
     df = df.sort_values("date")
 
-    # Filter to requested window
     start = pd.to_datetime(start_date)
     end = pd.to_datetime(end_date)
     df = df[(df["date"] >= start) & (df["date"] <= end)].copy()
 
-    # Basic sanity
     df = df.drop_duplicates(subset=["date"], keep="last")
     if df.empty:
         raise RuntimeError("Downloaded SPY data is empty after date filtering")
 
-    # Save filtered snapshot (raw-for-our-run)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(cache_path, index=False)
     logger.info("Wrote SPY snapshot: %s", cache_path.as_posix())
@@ -88,8 +83,7 @@ def acquire_spy_from_stooq(
     }
     return df, meta
 
-
-def acquire_fred_series(
+def acquire_fred_series(  # pylint: disable=too-many-locals
     paths: Dict[str, Path],
     logger: logging.Logger,
     series_id: str,
@@ -128,7 +122,6 @@ def acquire_fred_series(
     sha = _sha256_bytes(raw)
     df = _read_csv_bytes(raw, logger=logger)
 
-    # FRED can label the date column as DATE or observation_date depending on endpoint/version.
     cols_map = {str(c).strip().upper(): str(c) for c in df.columns}
     date_col = cols_map.get("DATE") or cols_map.get("OBSERVATION_DATE")
     if date_col is None:
@@ -141,7 +134,6 @@ def acquire_fred_series(
     series_key = str(series_id).strip().upper()
     value_col = cols_map.get(series_key)
 
-    # Heuristic fallback: if series column name differs, take the single non-DATE column.
     if value_col is None:
         non_date_cols = [c for c in df.columns if str(c) != str(date_col)]
         if len(non_date_cols) == 1:
@@ -149,8 +141,8 @@ def acquire_fred_series(
         else:
             preview = raw[:200].decode("utf-8", errors="replace")
             raise RuntimeError(
-                f"FRED CSV missing expected series column for {series_id}. Columns={list(df.columns)}; "
-                f"response_preview={preview!r}"
+                f"FRED CSV missing expected series column for {series_id}. "
+                f"Columns={list(df.columns)}; response_preview={preview!r}"
             )
 
     df = df.rename(columns={date_col: "date", value_col: "value"})
@@ -163,7 +155,6 @@ def acquire_fred_series(
     df = df.sort_values("date")
     df = df.drop_duplicates(subset=["date"], keep="last")
 
-    # Coerce missing '.' to NaN and numeric conversion
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,8 +179,7 @@ def acquire_fred_series(
     }
     return df, meta
 
-
-def collect_data(
+def collect_data(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     paths: Dict[str, Path],
     logger: logging.Logger,
     start_date: str,
@@ -209,15 +199,12 @@ def collect_data(
     """
     pd = _require_pandas(logger)
 
-    # Folder layout under artifacts/data/
     raw_dir = paths["data"] / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
 
-    # Provenance manifest (append/update by dataset_id)
     provenance_path = paths["data"] / "provenance.json"
     provenance: Dict[str, Dict] = _load_json_if_exists(provenance_path)
 
-    # --- Prices (SPY) ---
     spy_df, spy_meta = acquire_spy_from_stooq(
         paths=paths,
         logger=logger,
@@ -227,7 +214,6 @@ def collect_data(
     )
     provenance[spy_meta["dataset_id"]] = spy_meta
 
-    # --- External (FRED superset) ---
     external_frames = []
     for sid in fred_series_ids:
         df, meta = acquire_fred_series(
