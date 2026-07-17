@@ -1,7 +1,7 @@
-# ELEC0136 Final Assessment — Trading Policy Pipeline
+# S&P 500 ML Trading Pipeline
 
 ## Overview
-This repository implements an end-to-end, reproducible pipeline that builds a Buy/Hold/Sell policy for the S&P 500 (using SPY as the proxy). The pipeline covers data acquisition, validation, storage, feature engineering, analysis, model training, and evaluation with saved artifacts.
+This repository implements an end-to-end, reproducible machine-learning pipeline that builds a Buy/Hold/Sell policy for the S&P 500, using SPY as a tradable market proxy. The pipeline covers data acquisition, validation, storage, feature engineering, analysis, model training, and evaluation with saved artifacts.
 
 ## Quickstart
 1. Create the environment: `conda env create -f environment.yml`
@@ -47,6 +47,7 @@ artifacts/
 - **Evaluation**: test metrics, baselines, and a long-only backtest.
 
 ## Notes
-- Single entrypoint: `main.py` (used by autograding).
+- Single entrypoint: `main.py`.
 - Configuration lives in `src/config.py`.
-- Autograding guidance: `TUTORIAL_AUTOGRADING.md`.
+- SPY is used as a liquid, tradable proxy for the S&P 500 index.
+- This project is for research and educational purposes and is not financial advice.
